@@ -34,6 +34,7 @@ from helper.mos_input import channel_count, normalization, normalize_channels, n
 from mos_models import build_mos_model
 from temporal_mae_dataset import project_range_features
 from utils_torch import spherical_projection
+from helper.mfmos_residual import is_residual_model
 
 
 def sequence_root(path):
@@ -233,12 +234,12 @@ def load_adapter(path, device):
     if not isinstance(cfg, dict) or "mos_model_params" not in cfg:
         raise ValueError("Checkpoint lacks a MOS config")
     name = cfg["mos_model_params"].get("name")
-    if name not in {"salsanext_mos", "salsanext", "salsanext_temporal_mos", "salsanext_temporal_e2e", "unet_small"}:
+    if name not in {"salsanext_mos", "salsanext", "salsanext_temporal_mos", "salsanext_temporal_e2e", "unet_small"} and not is_residual_model(cfg):
         raise ValueError(f"Unsupported benchmark model: {name}")
     mode = cfg["mos_data_params"].get("input_mode", "range_residual")
     expected = channel_count(mode, cfg["mos_data_params"].get("residual_offsets", [1]))
     actual = int(cfg["mos_model_params"].get("in_channels", -1))
-    if actual != expected:
+    if actual != expected and not is_residual_model(cfg):
         raise ValueError(f"Checkpoint config: {mode} requires {expected} channels, model has {actual}")
     normalization(cfg, mode)
     model = build_mos_model(cfg)
@@ -298,6 +299,13 @@ def apply_temporal_ablation(inputs, mode='none'):
 
 def temporal_gamma_metadata(model):
     """Read the loaded attention scale; never modify parameters or RNG state."""
+    if getattr(model, 'temporal_fusion', 'cross_attention') != 'cross_attention':
+        return None
+    return temporal_scale_metadata(model)
+
+
+def temporal_scale_metadata(model):
+    """Fusion scale shared by attention and pointwise MLP, without mutation."""
     gamma = getattr(getattr(model, 'temporal', None), 'gamma', None)
     if gamma is None:
         return None
@@ -306,6 +314,15 @@ def temporal_gamma_metadata(model):
         raise ValueError('Checkpoint temporal.gamma contains non-finite values')
     return dict(gamma_mean=float(gamma.mean()), gamma_mean_abs=float(gamma.abs().mean()),
                 gamma_min=float(gamma.min()), gamma_max=float(gamma.max()))
+
+
+def temporal_fusion_metadata(model):
+    if not hasattr(model, 'temporal_fusion'):
+        return None
+    return dict(type=model.temporal_fusion,
+                parameter_count=sum(p.numel() for p in model.temporal.parameters()),
+                gamma=temporal_scale_metadata(model),
+                pointwise=model.temporal_fusion == 'concat_mlp')
 
 
 def save_csv(path, rows):
@@ -465,6 +482,8 @@ def select_best_threshold(rows):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--residual-ablation', choices=['none', 'mask_context', 'bypass_attention'], default='none',
+                        help='Residual-attention intervention; MOS target coverage stays unchanged')
     parser.add_argument("--disable-semantic-gate", action="store_true",
                         help="Bypass only the trained semantic bottleneck gate at runtime")
     parser.add_argument('--temporal-ablation', choices=TEMPORAL_ABLATIONS, default='none',
@@ -549,10 +568,14 @@ def main(argv=None):
     indexed = index_sequences(root, ids)
     device = torch.device(args.device)
     model, cfg, payload = load_adapter(args.checkpoint, device)
+    if args.residual_ablation != 'none' and cfg['mos_model_params']['name'] != 'salsanext_residual_attention':
+        parser.error('--residual-ablation requires the residual-attention model')
     gate_metadata = semantic_gate_ablation_metadata(model, args.disable_semantic_gate)
     temporal_metadata = temporal_ablation_metadata(model, args.temporal_ablation, args.disable_semantic_gate)
     gamma_metadata = temporal_gamma_metadata(model)
     forward_options = {"disable_semantic_gate": True} if args.disable_semantic_gate else {}
+    if args.residual_ablation != 'none':
+        forward_options[args.residual_ablation] = True
     if args.temporal_ablation == 'bypass_temporal':
         forward_options['disable_temporal_fusion'] = True
     if args.movable_diagnostics:
@@ -567,6 +590,11 @@ def main(argv=None):
     lmnet = projection_mode(cfg) == 'lmnet'
     name = cfg["mos_model_params"]["name"]
     temporal = name in {"salsanext_temporal_mos", "salsanext_temporal_e2e"}
+    residual_only = is_residual_model(cfg)
+    if residual_only:
+        from helper.mfmos_residual import settings as residual_settings
+        from mfmos_residual_dataset import residual_input
+        residual_spec = residual_settings(cfg)
     e2e = name == "salsanext_temporal_e2e"
     mp = cfg["model_params"]
     input_mode = cfg["mos_data_params"].get("input_mode", "range_residual")
@@ -605,7 +633,15 @@ def main(argv=None):
             bootstrapped = 0
             selected = scans[:args.max_frames] if args.max_frames else scans
             for index, scan in enumerate(selected):
-                if temporal:
+                if residual_only:
+                    sample = dict(seq_dir=str(root/seq), seq_id=seq, scan_path=str(scan), frame_stem=scan.stem)
+                    x, valid, offsets, residual_projection = residual_input(sample, cfg, residual_spec, residual_spec['eval_stride'])
+                    inputs = tuple(part.unsqueeze(0) for part in (x, valid, offsets))
+                    bootstrapped += int(int(scan.stem) < max(offsets.tolist()))
+                    projected_range = np.zeros((projection.height, projection.width), np.float32)
+                    occupied = residual_projection.occupied
+                    projected_range[occupied] = residual_projection.ranges[residual_projection.indices[occupied]]
+                elif temporal:
                     temporal_result = temporal_input(
                         scans, index, poses[seq], cfg, args.history_init, e2e,
                         return_projected_range=args.postprocess == "knn" or args.movable_diagnostics,
@@ -631,9 +667,11 @@ def main(argv=None):
                     if not isinstance(output, tuple) or len(output) != 2:
                         raise ValueError("Movable checkpoint did not return (mos_logits, movable_logits)")
                     logits, movable_logits = output
-                    if movable_logits.shape != (1, 2, projection.height, projection.width):
+                    movable_classes = 3 if getattr(model, 'movable_mode', 'none') == 'mfmos' else 2
+                    if movable_logits.shape != (1, movable_classes, projection.height, projection.width):
                         raise ValueError(f"Unexpected movable-head output shape: {tuple(movable_logits.shape)}")
-                    movable_probability = moving_probability_from_logits(movable_logits)
+                    movable_probability = (movable_logits.float().softmax(1)[0, 2].cpu().numpy()
+                                           if movable_classes == 3 else moving_probability_from_logits(movable_logits))
                 else:
                     logits = model(*(part.to(device) for part in inputs), **forward_options)
                 if logits.shape != (1, 2, projection.height, projection.width):
@@ -807,12 +845,15 @@ def main(argv=None):
     metadata = {"checkpoint_sha256": checkpoint_hash.hexdigest(),
         "semantic_gate_ablation": gate_metadata, "checkpoint_model_config": cfg,
         "temporal_ablation": temporal_metadata, "temporal_attention_gamma": gamma_metadata,
+        "temporal_fusion": temporal_fusion_metadata(model),
         "history_reference_offsets": cfg['mos_data_params'].get('previous_offsets', []) if e2e else [],
         "checkpoint": str(args.checkpoint.resolve()), "checkpoint_epoch": payload.get("epoch"),
         "checkpoint_train_sequences": cfg["mos_data_params"].get("train_sequences"),
         "eval_sequences": ids, "sequence_07_role": next((role for role in ('train', 'val', 'test')
             if '07' in {str(s).zfill(2) for s in cfg['mos_data_params'].get(role+'_sequences', [])}), 'unused'),
         "dataset_root": str(root), "model": name, "input_mode": input_mode,
+        "mfmos_residual": residual_spec if residual_only else None,
+        "residual_ablation": args.residual_ablation,
         "channel_names": (["x", "y", "z", "range", "intensity"] if "intensity" in input_mode else None),
         "normalization": normalization(cfg, input_mode),
         "moving_threshold": args.moving_threshold,

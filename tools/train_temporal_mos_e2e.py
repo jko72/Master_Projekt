@@ -40,6 +40,10 @@ from helper.mos_auxiliary import (auxiliary_settings, validate_auxiliary_config,
                                   corrected_task_loss, semantic_model_settings, normalized_semantic_model_params)
 from helper.mos_optimization import make_optimizer, make_scheduler, LMNetWarmup
 from helper.temporal_offset_sampling import validate_temporal_offset_sampling, TemporalOffsetStatistics
+from helper.temporal_usage import usage_settings, TemporalUsageStatistics
+from helper.temporal_fusion import temporal_fusion_settings
+from helper.mfmos_residual import is_residual_model, validate_config as validate_residual_config
+from mos_models.salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
 
 
 def distributed():
@@ -115,19 +119,30 @@ def read_config(path):
         path = ROOT / path
     with path.open("r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle)
-    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e":
-        raise ValueError("This entry requires mos_model_params.name=salsanext_temporal_e2e")
+    from helper.mos_backbone import backbone_settings
+    backbone_settings(cfg)
+    temporal_fusion_settings(cfg)
+    residual_model = is_residual_model(cfg)
+    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e" and not residual_model:
+        raise ValueError("This entry requires a temporal E2E or residual-only MOS model")
     if int(cfg["mos_model_params"].get("num_classes", 2)) != 2:
         raise ValueError("Supervised MOS requires num_classes=2; use the MAE entry for reconstruction")
     if cfg["mos_model_params"].get("fusion", "bottleneck_only") != "bottleneck_only":
         raise ValueError("Only bottleneck_only fusion is implemented")
     mode = cfg["mos_data_params"].get("input_mode")
-    if mode not in {"range_xyz", "range_xyz_intensity"} or int(cfg["mos_data_params"].get("ignore_index", -1)) != -1:
-        raise ValueError("This path requires range_xyz or range_xyz_intensity input and ignore_index=-1")
-    expected = channel_count(mode)
-    if int(cfg["mos_model_params"].get("in_channels", expected)) != expected:
-        raise ValueError(f"mos_model_params.in_channels must be {expected} for {mode}")
-    cfg["mos_model_params"]["in_channels"] = expected
+    if residual_model:
+        validate_residual_config(cfg)
+        from helper.mfmos_residual import settings
+        spec = settings(cfg)
+        # Store the content fingerprint without an environment-specific absolute path.
+        cfg['mos_data_params'].setdefault('mfmos_residual', {})['train_manifest_sha256'] = spec['train_manifest_sha256']
+    else:
+        if mode not in {"range_xyz", "range_xyz_intensity"} or int(cfg["mos_data_params"].get("ignore_index", -1)) != -1:
+            raise ValueError("This path requires range_xyz or range_xyz_intensity input and ignore_index=-1")
+        expected = channel_count(mode)
+        if int(cfg["mos_model_params"].get("in_channels", expected)) != expected:
+            raise ValueError(f"mos_model_params.in_channels must be {expected} for {mode}")
+        cfg["mos_model_params"]["in_channels"] = expected
     normalization(cfg, mode)
     cfg["mos_augmentation"] = augmentation_settings(cfg.get("mos_augmentation"), mode)
     projection_mode(cfg)
@@ -143,6 +158,7 @@ def read_config(path):
         cfg['mos_auxiliary'] = validate_auxiliary_config(cfg)
     semantic_model_settings(cfg)
     validate_temporal_offset_sampling(cfg)
+    usage_settings(cfg)
     return path.resolve(), cfg
 
 
@@ -156,6 +172,14 @@ def validate_resume_model_params(saved_cfg, cfg):
     semantic_model_settings(cfg)
     before = normalized_semantic_model_params(saved_cfg.get('mos_model_params'))
     after = normalized_semantic_model_params(cfg.get('mos_model_params'))
+    before.setdefault('backbone_variant', 'legacy')
+    after.setdefault('backbone_variant', 'legacy')
+    before.setdefault('temporal_fusion', 'cross_attention')
+    after.setdefault('temporal_fusion', 'cross_attention')
+    before.setdefault('gamma_init', 1e-3)
+    after.setdefault('gamma_init', 1e-3)
+    before.setdefault('temporal_skip2', False)
+    after.setdefault('temporal_skip2', False)
     if before != after:
         raise ValueError('Resume config mismatch: mos_model_params (including movable_branch/semantic_fusion)')
 
@@ -178,8 +202,14 @@ def check_splits(data):
 
 def make_loader(cfg, split, batch_size, workers, device):
     data = cfg["mos_data_params"]
-    sequences = select_sequences(make_sequences(cfg["dataset_path"]), data[f"{split}_sequences"], split)
-    dataset = TemporalMOSE2EDataset(sequences, cfg, split=split)
+    if is_residual_model(cfg):
+        from helper.mfmos_residual import load_sequences
+        from mfmos_residual_dataset import MFMOSResidualDataset
+        sequences = load_sequences(cfg['dataset_path'], data[f'{split}_sequences'])
+        dataset = MFMOSResidualDataset(sequences, cfg, split=split)
+    else:
+        sequences = select_sequences(make_sequences(cfg["dataset_path"]), data[f"{split}_sequences"], split)
+        dataset = TemporalMOSE2EDataset(sequences, cfg, split=split)
     if len(dataset) == 0:
         raise ValueError(f"No usable {split} samples after previous_offsets filtering")
     seed = int(cfg["mos_train_params"]["seed"])
@@ -232,7 +262,7 @@ def amp_settings(cfg, device):
 
 def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
               accumulation=1, amp=False, amp_dtype=torch.bfloat16, clip=5.0, max_batches=None,
-              diagnose_validation=False, update_scheduler=None, sample_log=None):
+              diagnose_validation=False, update_scheduler=None, sample_log=None, temporal_usage=None):
     phase_start = time.perf_counter()
     training = optimizer is not None
     offset_stats = TemporalOffsetStatistics(loader.dataset) if training else None
@@ -240,6 +270,10 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         print(f"[val-diagnostic] rank={dist.get_rank() if distributed() else 0} "
               "entering model.eval", flush=True)
     model.train(training)
+    usage_stats = (TemporalUsageStatistics(temporal_usage, device)
+                   if training and temporal_usage and temporal_usage['enabled'] else None)
+    if usage_stats is not None and not hasattr(unwrap_model(model), 'training_usage_probe'):
+        raise ValueError('Training usage tracking requires the Current/History temporal model')
     if not training:
         if diagnose_validation:
             print(f"[val-diagnostic] rank={dist.get_rank() if distributed() else 0} "
@@ -254,7 +288,10 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                 raise FloatingPointError("Non-finite model state before validation")
     forward_model = model if training else unwrap_model(model)
     counts = empty_counts()
+    residual_input_counts = torch.zeros(3, dtype=torch.int64, device=device)
+    residual_inputs = isinstance(unwrap_model(model), (SalsaNextResidualStack, SalsaNextResidualAttention))
     aux_criterion = getattr(criterion, 'movable_criterion', None)
+    mfmos_movable = getattr(aux_criterion, 'author_rank_local_reduction', False)
     residual_criterion = getattr(criterion, 'residual_criterion', None)
     residual_stats = None
     if residual_criterion is not None:
@@ -262,6 +299,8 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         residual_stats = ResidualStatistics(criterion.residual_settings, device)
     pending = []
     aux_counts = empty_counts()
+    if mfmos_movable:
+        aux_counts['ignored_predictions_on_labeled_pixels'] = 0
     aux_ce_sum = aux_weight_sum = aux_lovasz_sum = 0.0
     total_loss = 0.0
     total_loss_weight = 0.0
@@ -302,6 +341,9 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
             y_movable = y_movable.to(device, non_blocking=True)
         else:
             x, valid, dt, y, _meta = batch
+        if residual_inputs:
+            stride = _meta['residual_stride'].to(device)
+            residual_input_counts += torch.stack([(stride == k).sum() for k in (1, 2, 3)])
         if offset_stats is not None and offset_stats.enabled:
             offset_stats.update(_meta)
             if primary() and index == 0:
@@ -316,6 +358,9 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                     lr_before_batch=optimizer.param_groups[0]['lr'] if training else None,
                     **({'sampled_previous_offset': int(_meta['sampled_previous_offset'][j])}
                        if 'sampled_previous_offset' in _meta else {}),
+                    **({'residual_stride': int(_meta['residual_stride'][j]),
+                        'residual_offsets': _meta['residual_offsets'][j].tolist()}
+                       if 'residual_stride' in _meta else {}),
                     history_available=[bool(v[j]) for v in _meta.get('history_available', [])])) + '\n')
         if diagnose_validation and not training and index == 0:
             sample_ids = list(zip(_meta["seq_id"], _meta["frame_stem"]))
@@ -332,17 +377,25 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         start = time.perf_counter()
         sync_step = (index + 1) % accumulation == 0 or index + 1 == limit
         sync_context = model.no_sync() if training and isinstance(model, DDP) and not sync_step else nullcontext()
+        usage_bank = None
+        track_usage = usage_stats is not None and usage_stats.selected(index)
         with torch.set_grad_enabled(training), sync_context:
             with torch.autocast(device_type=device.type, dtype=amp_dtype,
                                 enabled=amp and device.type == "cuda"):
+                forward_kwargs = {'return_training_usage': True} if track_usage else {}
+                predicted = forward_model(x, valid, dt,
+                    **({'return_aux': True} if residual_criterion is not None or aux_criterion is not None else {}),
+                    **forward_kwargs)
+                if track_usage:
+                    predicted, usage_bank = predicted
                 if residual_criterion is not None:
-                    logits, residual_output = forward_model(x, valid, dt, return_aux=True)
+                    logits, residual_output = predicted
                     residual_components = residual_criterion.components(residual_output, residual_target, residual_valid)
                 elif aux_criterion is not None:
-                    logits, movable_logits = forward_model(x, valid, dt, return_aux=True)
+                    logits, movable_logits = predicted
                     aux_components = loss_components(aux_criterion, movable_logits, y_movable)
                 else:
-                    logits = forward_model(x, valid, dt)
+                    logits = predicted
                 components = loss_components(criterion, logits, y)
                 loss_ce, loss_lovasz = components["loss_ce"], components["loss_lovasz"]
                 loss = components["loss_total"]
@@ -376,7 +429,17 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                     world_size = dist.get_world_size() if distributed() else 1
                     backward_loss = backward_loss + criterion.auxiliary_loss_weight * (
                         residual_components['loss_sum'] * world_size / group_count.clamp_min(1))
-                scaler.scale(backward_loss).backward()
+                if track_usage:
+                    usage_stats.watch(usage_bank, scale=scaler.get_scale(), group_size=group_size)
+                try:
+                    scaler.scale(backward_loss).backward()
+                finally:
+                    if track_usage:
+                        usage_stats.unwatch()
+                # Restore BN buffers only AFTER the real backward has consumed them.
+                if track_usage:
+                    usage_stats.probe(unwrap_model(model), usage_bank, y, criterion, amp, amp_dtype)
+                    usage_bank = None
                 if sync_step:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(
@@ -401,11 +464,17 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         total_loss_weight += weight
         total_lovasz += float(loss_lovasz.detach())
         if aux_criterion is not None:
-            aux_weight = float(aux_criterion.weight[y_movable[y_movable != -1]].sum())
+            aux_weight = float(aux_criterion.weight[y_movable[y_movable != aux_criterion.ignore_index]].sum())
             aux_ce_sum += float(aux_components['loss_ce'].detach()) * aux_weight
             aux_weight_sum += aux_weight
             aux_lovasz_sum += float(aux_components['loss_lovasz'].detach())
-            add_counts(aux_counts, compute_counts_from_pred_target(movable_logits.detach().argmax(1), y_movable))
+            if mfmos_movable:
+                from helper.mfmos_movable import movable_counts
+                part = movable_counts(movable_logits.detach().argmax(1), y_movable)
+                for key in aux_counts:
+                    aux_counts[key] += part[key]
+            else:
+                add_counts(aux_counts, compute_counts_from_pred_target(movable_logits.detach().argmax(1), y_movable))
         if residual_stats is not None:
             residual_stats.update(residual_output, residual_target, residual_valid,
                                   residual_components, residual.get('stats'))
@@ -468,11 +537,15 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                       movable_iou=metrics['moving_iou'], movable_f1=metrics['moving_f1'],
                       movable_precision=metrics['moving_precision'], movable_recall=metrics['moving_recall'],
                       multitask_loss_total=mean_total + criterion.auxiliary_loss_weight * aux_total,
-                      movable_non_movable_class_weight=float(aux_criterion.weight[0]),
-                      movable_class_weight=float(aux_criterion.weight[1]),
+                      movable_non_movable_class_weight=float(aux_criterion.weight[getattr(aux_criterion, 'non_movable_index', 0)]),
+                      movable_class_weight=float(aux_criterion.weight[getattr(aux_criterion, 'movable_index', 1)]),
                       mos_static_class_weight=float(criterion.weight[0]),
                       mos_moving_class_weight=float(criterion.weight[1]),
                       parameter_count=sum(p.numel() for p in model.parameters()))
+        if mfmos_movable:
+            result.update(movable_ignored_predictions_on_labeled_pixels=aux_counts['ignored_predictions_on_labeled_pixels'],
+                          movable_labeled_pixels=aux_counts['valid_pixels'] + aux_counts['ignored_predictions_on_labeled_pixels'],
+                          movable_loss_rank_local=True, movable_num_classes=3)
     if residual_stats is not None:
         result.update(residual_stats.finish(mean_total, criterion.auxiliary_loss_weight),
                       parameter_count=sum(p.numel() for p in model.parameters()))
@@ -486,6 +559,24 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         result.update(offset_stats.finish(device))
         if primary():
             print(f"[temporal-offset-sampling] {json.dumps({k: result[k] for k in result if k.startswith('offset_') or k == 'missing_history_count'})}", flush=True)
+    if residual_inputs:
+        if distributed():
+            dist.all_reduce(residual_input_counts)
+        total = max(int(residual_input_counts.sum()), 1)
+        for k, count in enumerate(residual_input_counts.tolist(), 1):
+            result[f'residual_stride_{k}_count'] = count
+            result[f'residual_stride_{k}_ratio'] = count/total
+    if usage_stats is not None:
+        result.update(usage_stats.finish(unwrap_model(model), criterion))
+        if primary():
+            print('[training-usage] ' + json.dumps({key: result['usage_'+key] for key in (
+                'probe_batches', 'probe_mask_history_loss_delta', 'probe_mask_current_loss_delta',
+                'probe_mask_history_moving_iou_drop', 'probe_mask_current_moving_iou_drop',
+                'history_to_current_bottleneck_grad_rms_ratio', 'probe_seconds_per_rank')}), flush=True)
+    if hasattr(unwrap_model(model), 'temporal_fusion'):
+        raw_model = unwrap_model(model)
+        result.update(parameter_count=sum(p.numel() for p in raw_model.parameters()),
+                      temporal_parameter_count=sum(p.numel() for p in raw_model.temporal.parameters()))
     return result
 
 
@@ -502,7 +593,12 @@ def gradient_health(model):
             nonfinite.append(name)
         elif (parameter.grad != 0).any():
             active.add(name.split(".")[0])
-    inactive = sorted({"encoder", "temporal", "decoder"} - active)
+    required = {"encoder", "decoder"}
+    if hasattr(unwrap_model(model), 'temporal'):
+        required.add('temporal')
+    if getattr(unwrap_model(model), 'movable_mode', 'none') == 'mfmos':
+        required.update(('mfmos_movable', 'mfmos_guidance'))
+    inactive = sorted(required - active)
     return {"missing": missing, "nonfinite": nonfinite, "inactive_modules": inactive}
 
 
@@ -519,7 +615,8 @@ def dry_run_step(model, x, valid, dt, y, criterion, optimizer, scaler, device,
             elif hasattr(criterion, 'movable_criterion'):
                 logits, movable_logits = model(x, valid, dt, return_aux=True)
                 # Synthetic targets exercise the same two-head path; real data has distinct labels.
-                loss = criterion(logits, y) + criterion.auxiliary_loss_weight * criterion.movable_criterion(movable_logits, y)
+                movable_target = y + 1 if getattr(criterion.movable_criterion, 'author_rank_local_reduction', False) else y
+                loss = criterion(logits, y) + criterion.auxiliary_loss_weight * criterion.movable_criterion(movable_logits, movable_target)
             else:
                 logits = model(x, valid, dt)
                 loss = criterion(logits, y)
@@ -564,13 +661,21 @@ def synthetic_dry_run(cfg, device):
     model = wrap_distributed(build_mos_model(cfg).to(device), device)
     height, width = ((int(cfg['model_params']['grid_height']), int(cfg['model_params']['grid_width']))
                      if projection_mode(cfg) == 'lmnet' else (32, 64))
-    t = len(cfg["mos_data_params"]["previous_offsets"]) + 1
-    x = torch.randn(1, t, int(cfg["mos_model_params"]["in_channels"]), height, width, device=device)
-    valid = torch.ones(1, t, height, width, dtype=torch.bool, device=device)
-    valid[:, 0, :4] = False
-    offsets = sorted(cfg["mos_data_params"]["previous_offsets"], reverse=True)
-    dt = torch.tensor([[-float(v) / cfg["mos_data_params"].get("scan_rate_hz", 10.0)
-                        for v in offsets] + [0.0]], device=device)
+    if is_residual_model(cfg):
+        from helper.mfmos_residual import offset_group
+        t = 8
+        x = torch.rand(1, 8, height, width, device=device)
+        valid = torch.ones_like(x, dtype=torch.bool)
+        valid[:, :, :4] = False
+        dt = torch.tensor([offset_group(3)], dtype=torch.float32, device=device)
+    else:
+        t = len(cfg["mos_data_params"]["previous_offsets"]) + 1
+        x = torch.randn(1, t, int(cfg["mos_model_params"]["in_channels"]), height, width, device=device)
+        valid = torch.ones(1, t, height, width, dtype=torch.bool, device=device)
+        valid[:, 0, :4] = False
+        offsets = sorted(cfg["mos_data_params"]["previous_offsets"], reverse=True)
+        dt = torch.tensor([[-float(v) / cfg["mos_data_params"].get("scan_rate_hz", 10.0)
+                            for v in offsets] + [0.0]], device=device)
     y = torch.randint(0, 2, (1, height, width), device=device)
     y[:, :4] = -1
     criterion = make_criterion(cfg, device)
@@ -595,6 +700,7 @@ def main():
     parser.add_argument("--pretrained_path", help="Full Temporal E2E MAE checkpoint; replaces only the output head")
     parser.add_argument('--resume', help='Resume model, optimizer, scheduler and RNG state at an epoch boundary')
     parser.add_argument("--log_root", help="Override mos_log_params.log_root for this run")
+    parser.add_argument('--dataset-root', help='Override dataset_path, e.g. for local cache smoke tests')
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch_size", type=int, help="Batch size per GPU/process")
@@ -616,10 +722,14 @@ def main():
 
 def train(args, device):
     cfg_path, cfg = read_config(args.cfg_path)
+    if getattr(args, 'dataset_root', None):
+        cfg['dataset_path'] = args.dataset_root
     if args.log_root is not None:
         cfg["mos_log_params"]["log_root"] = args.log_root
     if getattr(args, "pretrained_path", None) is not None:
         cfg["mos_train_params"]["pretrained_path"] = args.pretrained_path
+    from helper.mos_backbone import backbone_settings, backbone_metadata
+    backbone_variant = backbone_settings(cfg)
     check_splits(cfg["mos_data_params"])
     train_cfg = cfg["mos_train_params"]
     rank = dist.get_rank() if distributed() else 0
@@ -641,12 +751,34 @@ def train(args, device):
                            "effective_global_batch_size": batch_size * world_size * accumulation,
                            "slurm_job_id": os.environ.get("SLURM_JOB_ID"), "cli_args": vars(args)}
     cfg['run_metadata']['model_options'] = semantic_model_settings(cfg)
+    temporal_usage = usage_settings(cfg)
+    if temporal_usage['enabled']:
+        cfg['run_metadata']['temporal_usage_tracking'] = dict(**temporal_usage,
+            intervention='train_mode_detached_encoder_features',
+            gradient_objective='mos_plus_auxiliary' if cfg.get('mos_auxiliary', {}).get('enabled', False) else 'mos',
+            current_mask_includes_decoder_skips=True, metric='sampled_training_pixel_iou',
+            preserve_rng_and_buffers=True)
+    if backbone_variant != 'legacy':
+        cfg['run_metadata']['backbone'] = backbone_metadata(cfg)
+        cfg['run_metadata']['geometric_augmentation_assumption'] = (
+            'Paper runs assumed to omit the commented residual flip; not established by released ablation logs')
     if projection_mode(cfg) == 'lmnet':
         cfg['run_metadata'].update(reference_commit=REFERENCE_COMMIT,
             comparison_deviations=[name for name, differs in
                 [('epochs_100_instead_of_150', epochs != 150), ('batch_size', batch_size != 1),
                  ('world_size', world_size != 1), ('gradient_accumulation', accumulation != 1),
                  ('amp', bool(train_cfg.get('amp', False)))] if differs])
+    if is_residual_model(cfg):
+        from helper.mfmos_residual import settings, REFERENCE_COMMIT as MFMOS_REFERENCE
+        spec = settings(cfg)
+        cfg['run_metadata'].update(reference_commit=MFMOS_REFERENCE,
+            residual_protocol=dict(train_manifest_sha256=spec['train_manifest_sha256'],
+                train_stride_probabilities=[.5, .25, .25], eval_stride=spec['eval_stride'],
+                cache_folder_template=spec['cache_folder_template'], cache_root=spec.get('cache_root')),
+            comparison_deviations=['residual_only_custom_backbone', 'geometric_augmentation_disabled',
+                                   '100_epochs_baseline_protocol', 'configured_microbatch_and_accumulation'])
+        if backbone_variant == 'mfmos_motion':
+            cfg['run_metadata']['comparison_deviations'][0] = 'mfmos_motion_blocks_binary_head'
     amp_enabled, amp_dtype = amp_settings(cfg, device)
     if device.type == "cuda":
         print(f"rank={rank} device={device} gpu={torch.cuda.get_device_name(device)}", flush=True)
@@ -660,6 +792,25 @@ def train(args, device):
     train_loader = make_loader(cfg, "train", batch_size, workers, device)
     val_loader = make_loader(cfg, "val", batch_size, workers, device)
     model = build_mos_model(cfg)
+    if getattr(model, 'movable_mode', 'none') == 'mfmos':
+        cfg['run_metadata']['mfmos_movable'] = dict(
+            implementation='author_current_range_encoder_decoder', guidance='five_current_encoder_MGA_stages',
+            mos_classes=2, movable_classes=3, movable_ignore_index=0, loss_coefficient=1.,
+            batchnorm='local_per_gpu', movable_ddp_loss_reduction='rank_local',
+            movable_decoder_at_inference=True)
+        if primary():
+            print(f"[mfmos-movable] {cfg['run_metadata']['mfmos_movable']}", flush=True)
+    if hasattr(model, 'temporal_fusion'):
+        cfg['run_metadata']['temporal_fusion'] = dict(
+            type=model.temporal_fusion,
+            parameter_count=sum(p.numel() for p in model.temporal.parameters()),
+            total_parameter_count=sum(p.numel() for p in model.parameters()),
+            current_decoder_skips=not hasattr(model, 'temporal_skip2'),
+            temporal_skip2=hasattr(model, 'temporal_skip2'),
+            gamma_init=cfg['mos_model_params'].get('gamma_init', 1e-3),
+            pointwise=model.temporal_fusion == 'concat_mlp')
+        if primary():
+            print(f"temporal_fusion={cfg['run_metadata']['temporal_fusion']}", flush=True)
     if train_cfg.get("pretrained_path") is not None:
         cfg["pretraining_transfer"] = load_mae_weights(model, train_cfg["pretrained_path"], cfg)
     model = wrap_distributed(model.to(device), device)
@@ -721,6 +872,8 @@ def train(args, device):
             torch.cuda.set_rng_state(state['cuda'].cpu(), device)
         train_loader.generator.set_state(state['loader'].cpu())
     for epoch in range(start_epoch, epochs + 1):
+        if hasattr(train_loader.dataset, 'set_epoch'):
+            train_loader.dataset.set_epoch(epoch)
         if isinstance(train_loader.sampler, DistributedSampler):
             train_loader.sampler.set_epoch(epoch)
         sample_log = (open(run_dir / f'samples_rank{rank}.jsonl', 'a')
@@ -729,7 +882,7 @@ def train(args, device):
                           accumulation, amp_enabled, amp_dtype,
                           float(train_cfg.get("clip_grad_norm", 5.0)), args.max_batches,
                           update_scheduler=scheduler if isinstance(scheduler, LMNetWarmup) else None,
-                          sample_log=sample_log)
+                          sample_log=sample_log, temporal_usage=temporal_usage)
         val = run_phase(model, val_loader, criterion, device, max_batches=args.max_batches,
                         amp=amp_enabled, amp_dtype=amp_dtype,
                         diagnose_validation=getattr(args, "diagnose_validation", False), sample_log=sample_log)

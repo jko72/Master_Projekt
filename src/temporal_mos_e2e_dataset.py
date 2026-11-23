@@ -32,6 +32,7 @@ class TemporalMOSE2EDataset(TemporalE2EInputMixin, MOSFrameDataset):
         from helper.mos_auxiliary import validate_auxiliary_config
         self.auxiliary_settings = validate_auxiliary_config(cfg)
         self.include_movable = self.auxiliary_settings['enabled'] and self.auxiliary_settings['task'] == 'movable'
+        self.mfmos_movable = self.include_movable and self.auxiliary_settings.get('implementation') == 'mfmos'
         self.include_residual = self.auxiliary_settings['enabled'] and self.auxiliary_settings['task'] == 'residual'
         data = cfg["mos_data_params"]
         self.offset_sampling = validate_temporal_offset_sampling(cfg)
@@ -86,6 +87,15 @@ class TemporalMOSE2EDataset(TemporalE2EInputMixin, MOSFrameDataset):
         return choices[int(torch.multinomial(weights / weights.sum(), 1))]
 
     def __getitem__(self, idx):
+        result = self._getitem(idx)
+        if self.mfmos_movable and result[4] is not None:
+            # Geometry/augmentation keep their existing {-1,0,1} contract.
+            # Only the public Movable target uses original author IDs {0,1,2}.
+            x, valid, dt, mos, movable, meta = result
+            return x, valid, dt, mos, movable + 1, meta
+        return result
+
+    def _getitem(self, idx):
         sample = self.samples[idx]
         if self.include_residual:
             return self._load_lmnet_residual_input(sample)

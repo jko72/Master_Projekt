@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from numbers import Real
 
 import torch
 from torch import nn
@@ -29,12 +30,14 @@ class LocalHistoricalAttention(nn.Module):
     """Shared comparison projection plus local historical K/V and no-match token."""
 
     def __init__(self, channels: int = 256, heads: int = 8, radius: int = 1,
-                 compare_channels: int = 64):
+                 compare_channels: int = 64, gamma_init: float = 1e-3):
         super().__init__()
         if channels % heads or channels <= 0 or heads <= 0 or radius < 0:
             raise ValueError("channels must divide heads; radius must be nonnegative")
         self.channels, self.heads, self.radius = channels, heads, radius
         self.compare_channels = compare_channels
+        if isinstance(gamma_init, bool) or not isinstance(gamma_init, Real) or not math.isfinite(gamma_init) or gamma_init < 0:
+            raise ValueError('gamma_init must be a finite nonnegative number')
         self.query = nn.Conv2d(channels, channels, 1)
         self.key = nn.Conv2d(channels, channels, 1)
         self.value = nn.Conv2d(channels, channels, 1)
@@ -47,11 +50,12 @@ class LocalHistoricalAttention(nn.Module):
             nn.Conv2d(channels + compare_channels + 6, channels, 1), nn.GELU(),
             nn.Conv2d(channels, channels, 1),
         )
-        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 1e-3))
+        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), float(gamma_init)))
 
     def forward(self, current: torch.Tensor, history: torch.Tensor,
                 current_valid: torch.Tensor, history_valid: torch.Tensor,
-                history_dt: torch.Tensor, return_diagnostics: bool = False):
+                history_dt: torch.Tensor, return_diagnostics: bool = False,
+                residual_offset_diagnostics: bool = False):
         b, c, h, w = current.shape
         if history.ndim != 5 or history.shape[0] != b or history.shape[2:] != (c, h, w):
             raise ValueError("history must be [B,T-1,C,H,W] matching current")
@@ -102,4 +106,6 @@ class LocalHistoricalAttention(nn.Module):
             return fused
         names = ("null_weight", "best_match", "dy", "dx", "dt", "entropy")
         diagnostics = {name: stats[..., i].reshape(b, h, w).detach() for i, name in enumerate(names)}
+        if residual_offset_diagnostics:
+            diagnostics['context_weight_mass'] = history_weights.reshape(b, h*w, t, k2).sum(-1).permute(0, 2, 1).reshape(b, t, h, w).detach()
         return fused, diagnostics

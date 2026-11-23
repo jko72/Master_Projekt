@@ -7,12 +7,26 @@ from .salsanext_temporal_e2e import SalsaNextTemporalE2E
 
 
 def build_mos_model(cfg):
+    from helper.temporal_fusion import temporal_fusion_settings
+    temporal_fusion = temporal_fusion_settings(cfg or {})
     from helper.mos_auxiliary import validate_auxiliary_config, semantic_model_settings
     auxiliary = validate_auxiliary_config(cfg or {})
     semantic = semantic_model_settings(cfg or {})
     params = (cfg or {}).get("mos_model_params", {}) or {}
 
     name = str(params.get("name", "unet_small")).lower()
+    from helper.mos_backbone import backbone_settings
+    backbone_variant = backbone_settings(cfg or {})
+    from helper.mfmos_residual import is_residual_model, validate_config
+    if is_residual_model(cfg):
+        validate_config(cfg)
+        from .salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
+        if name == 'salsanext_residual_stack':
+            return SalsaNextResidualStack(float(params.get('dropout', .1)), backbone_variant)
+        return SalsaNextResidualAttention(float(params.get('dropout', .1)),
+            int(params.get('attention_heads', 8)), int(params.get('radius', 1)),
+            int(params.get('compare_channels', 64)), float(cfg['mos_data_params'].get('scan_rate_hz', 10)),
+            backbone_variant)
     if auxiliary['enabled'] and name != 'salsanext_temporal_e2e':
         raise ValueError('Movable auxiliary requires salsanext_temporal_e2e')
     in_channels = int(params.get("in_channels", 2))
@@ -35,6 +49,7 @@ def build_mos_model(cfg):
             in_channels=in_channels,
             num_classes=num_classes,
             dropout=dropout,
+            backbone_variant=backbone_variant,
         )
 
     if name == "salsanext_temporal_mos":
@@ -50,6 +65,11 @@ def build_mos_model(cfg):
             radius=int(params.get("radius", 1)),
             compare_channels=int(params.get("compare_channels", 64)),
             auxiliary_task=auxiliary['task'] if auxiliary['enabled'] else None,
+            backbone_variant=backbone_variant,
+            temporal_fusion=temporal_fusion,
+            gamma_init=params.get('gamma_init', 1e-3),
+            temporal_skip2=params.get('temporal_skip2', False),
+            movable_mode=('mfmos' if auxiliary['enabled'] and auxiliary.get('implementation') == 'mfmos' else 'none'),
             **semantic,
         )
 
