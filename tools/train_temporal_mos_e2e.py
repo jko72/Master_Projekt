@@ -80,7 +80,8 @@ def setup_device(requested):
         backend = "nccl" if device.type == "cuda" else "gloo"
         print(f"[startup] rank={os.environ.get('RANK')} initializing {backend}, "
               f"master={os.environ.get('MASTER_ADDR')}:{os.environ.get('MASTER_PORT')}", flush=True)
-        dist.init_process_group(backend=backend, timeout=datetime.timedelta(seconds=120))
+        timeout = int(os.environ.get('MOS_DISTRIBUTED_TIMEOUT_SECONDS', '120'))
+        dist.init_process_group(backend=backend, timeout=datetime.timedelta(seconds=timeout))
         print(f"[startup] rank={dist.get_rank()} process group ready", flush=True)
     return device
 
@@ -119,6 +120,10 @@ def read_config(path):
         path = ROOT / path
     with path.open("r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle)
+    from helper.mfmos_reference import is_reference, validate_reference
+    if is_reference(cfg):
+        validate_reference(cfg)
+        return path.resolve(), cfg
     from helper.mos_backbone import backbone_settings
     backbone_settings(cfg)
     temporal_fusion_settings(cfg)
@@ -137,8 +142,8 @@ def read_config(path):
         # Store the content fingerprint without an environment-specific absolute path.
         cfg['mos_data_params'].setdefault('mfmos_residual', {})['train_manifest_sha256'] = spec['train_manifest_sha256']
     else:
-        if mode not in {"range_xyz", "range_xyz_intensity"} or int(cfg["mos_data_params"].get("ignore_index", -1)) != -1:
-            raise ValueError("This path requires range_xyz or range_xyz_intensity input and ignore_index=-1")
+        if mode not in {"range", "range_xyz", "range_xyz_intensity"} or int(cfg["mos_data_params"].get("ignore_index", -1)) != -1:
+            raise ValueError("This path requires range, range_xyz or range_xyz_intensity input and ignore_index=-1")
         expected = channel_count(mode)
         if int(cfg["mos_model_params"].get("in_channels", expected)) != expected:
             raise ValueError(f"mos_model_params.in_channels must be {expected} for {mode}")
@@ -722,6 +727,10 @@ def main():
 
 def train(args, device):
     cfg_path, cfg = read_config(args.cfg_path)
+    from helper.mfmos_reference import is_reference
+    if is_reference(cfg):
+        from helper.mfmos_reference_training import train_reference
+        return train_reference(args, cfg_path, cfg, device)
     if getattr(args, 'dataset_root', None):
         cfg['dataset_path'] = args.dataset_root
     if args.log_root is not None:

@@ -22,11 +22,11 @@ def validate_input(x, valid, offsets):
 
 
 class SalsaNextResidualStack(nn.Module):
-    def __init__(self, dropout=.1, backbone_variant='legacy'):
+    def __init__(self, dropout=.1, backbone_variant='legacy', num_classes=2):
         super().__init__()
         self.in_channels = 8
         self.encoder = SalsaNextEncoder(8, dropout, backbone_variant)
-        self.decoder = SalsaNextDecoder(2, dropout, backbone_variant)
+        self.decoder = SalsaNextDecoder(num_classes, dropout, backbone_variant)
 
     def forward(self, x, valid, offsets):
         validate_input(x, valid, offsets)

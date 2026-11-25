@@ -34,3 +34,18 @@ from the same commit and from the frozen source of reference run 10578:
 Lovasz directly, preserving their upstream licenses and notices. The semantic
 branch and MGA wiring are in `src/mos_models/mfmos_movable.py`; the integration
 and training protocol are described in `MFMOS_MOVABLE.md` at the project root.
+
+The opt-in three-class residual reference vendors additional unchanged files
+under `reference/`, copied from the frozen source of author run 10578.
+`reference/sources.json` records each upstream path and SHA256. They include the
+original scan/parser classes, training manifest, KNN and official point evaluator.
+`src/helper/mfmos_reference.py` isolates imports and supplies NumPy's removed
+`float` alias locally; unused Open3D normal-map and rotation imports are omitted.
+Supervised projection, augmentation and residual loading execute the original
+class bodies. Original folder names are provided by symlinks in the new run,
+without modifying the SemanticKITTI directories or converting residual files.
+
+This mode reconstructs the published motion subgraph using our encoder/decoder;
+the original repository does not supply a separate complete Table III (i)
+ablation implementation. The 100-epoch budget and modern Torch runtime remain
+explicit deviations. See the reference section in `MFMOS_RESIDUALS.md`.

@@ -39,8 +39,8 @@ class SalsaNextTemporalE2E(nn.Module):
                  backbone_variant='legacy', temporal_fusion='cross_attention',
                  gamma_init=1e-3, temporal_skip2=False, movable_mode='none'):
         super().__init__()
-        if in_channels not in {4, 5} or num_classes not in {2, 5} or (num_classes == 5 and in_channels != 5):
-            raise ValueError("Temporal E2E requires XYZR/XYZRI MOS (2 outputs) or XYZRI reconstruction (5 outputs)")
+        if in_channels not in {1, 4, 5} or num_classes not in {2, 5} or (num_classes == 5 and in_channels != 5):
+            raise ValueError("Temporal E2E requires range/XYZR/XYZRI MOS (2 outputs) or XYZRI reconstruction (5 outputs)")
         self.in_channels = in_channels
         self.num_classes = num_classes
         if movable_mode not in ('none', 'mfmos'):

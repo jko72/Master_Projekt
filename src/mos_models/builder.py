@@ -7,6 +7,12 @@ from .salsanext_temporal_e2e import SalsaNextTemporalE2E
 
 
 def build_mos_model(cfg):
+    from helper.mfmos_reference import is_reference, validate_reference
+    if is_reference(cfg):
+        validate_reference(cfg)
+        from .salsanext_residual import SalsaNextResidualStack
+        from helper.mfmos_reference import reference_batchnorm
+        return reference_batchnorm(SalsaNextResidualStack(.2, 'mfmos_motion', num_classes=3))
     from helper.temporal_fusion import temporal_fusion_settings
     temporal_fusion = temporal_fusion_settings(cfg or {})
     from helper.mos_auxiliary import validate_auxiliary_config, semantic_model_settings

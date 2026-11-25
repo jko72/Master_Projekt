@@ -45,8 +45,8 @@ class TemporalMOSE2EDataset(TemporalE2EInputMixin, MOSFrameDataset):
             raise ValueError("scan_rate_hz must be positive")
         self.sequence_map = {self._normalize_seq_id(s["seq_id"]): s for s in sequences}
         self.temporal_input_mode = data.get("input_mode", "range_xyz")
-        if self.temporal_input_mode not in {"range_xyz", "range_xyz_intensity"}:
-            raise ValueError("Temporal E2E input_mode must be range_xyz or range_xyz_intensity")
+        if self.temporal_input_mode not in {"range", "range_xyz", "range_xyz_intensity"}:
+            raise ValueError("Temporal E2E input_mode must be range, range_xyz or range_xyz_intensity")
         self.augmentation = TemporalMOSAugmentation(
             augmentation_settings(cfg.get("mos_augmentation"), self.temporal_input_mode), split)
         super().__init__(sequences, cfg, split=split, input_mode=self.temporal_input_mode,

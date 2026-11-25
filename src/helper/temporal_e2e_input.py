@@ -2,7 +2,8 @@
 import numpy as np
 import torch
 from helper.residual_helper import transform_points
-from helper.mos_input import normalization, normalize_feature_tensor
+from helper.mos_input import (normalization, normalize_feature_tensor,
+                              select_temporal_features, temporal_channel_names)
 from temporal_mae_dataset import project_range_features
 
 
@@ -85,7 +86,8 @@ class TemporalE2EInputMixin:
         offsets = self.offsets if offsets is None else offsets
         spec = normalization(self.cfg, self.temporal_input_mode)
         features, masks, y = self.augmentation.range_views(features, masks, y)
-        x = torch.stack([normalize_feature_tensor(f, m, spec) for f, m in zip(features, masks)])
+        x = torch.stack([normalize_feature_tensor(select_temporal_features(f, self.temporal_input_mode), m, spec)
+                         for f, m in zip(features, masks)])
         valid = torch.stack(masks)[:, 0].bool()
         for j, present in enumerate(available):
             if not present:
@@ -98,7 +100,7 @@ class TemporalE2EInputMixin:
             raise ValueError(f'Non-finite projection at {sample["scan_path"]}')
         meta = dict(sample, history_paths=paths, previous_offsets=list(offsets),
                     history_available=available, normalization=spec['mode'], projection_mode='lmnet',
-                    channel_names=['x', 'y', 'z', 'range'] + (['intensity'] if x.shape[1] == 5 else []))
+                    channel_names=temporal_channel_names(self.temporal_input_mode))
         if len(offsets) == 1:
             meta['sampled_previous_offset'] = offsets[0]
         return x, valid, dt, y, meta
@@ -169,7 +171,7 @@ class TemporalE2EInputMixin:
         ) for points in scans))
         features, masks, y = self.augmentation.range_views(features, masks, y)
         spec = normalization(self.cfg, self.temporal_input_mode)
-        x = torch.stack([normalize_feature_tensor(feature, mask, spec)
+        x = torch.stack([normalize_feature_tensor(select_temporal_features(feature, self.temporal_input_mode), mask, spec)
                          for feature, mask in zip(features, masks)])
         valid = torch.stack(masks)[:, 0].bool()
         dt = torch.tensor([-off / self.scan_rate_hz for off in self.offsets] + [0.0], dtype=torch.float32)
@@ -180,6 +182,6 @@ class TemporalE2EInputMixin:
         meta = {"seq_id": sample["seq_id"], "frame_index": i,
                 "frame_stem": sample["frame_stem"], "scan_path": sample["scan_path"],
                 "history_paths": paths[:-1], "previous_offsets": self.offsets,
-                "channel_names": ["x", "y", "z", "range"] + (["intensity"] if x.shape[1] == 5 else []),
+                "channel_names": temporal_channel_names(self.temporal_input_mode),
                 "normalization": spec["mode"]}
         return x, valid, dt, y, meta

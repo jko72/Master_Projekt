@@ -1,5 +1,140 @@
 # Residual-only MOS experiments
 
+## Three-class author reference for rerunning 9197
+
+Configuration: `src/configs/mos_semanticKitti_residual_stack_mfmos_reference.yaml`.
+The existing `tools/train_temporal_mos_e2e.py` dispatches this explicitly enabled
+mode to `helper.mfmos_reference_training`. Historical binary configurations retain
+their original trainer/model/dataset behavior. This is a reconstructed MF-MOS (i)
+motion-only experiment, without semantic branch, CA or SIEM.
+
+The reference uses the author's already generated
+`residual_images_1_MFMOS` through `residual_images_8_MFMOS` NPY directories for all
+splits, with fixed offsets 1..8. The unchanged author parser handles Current
+projection, 0/1/2 targets, spatial translation/Y flip and point dropout. As in the
+released parser, precomputed residuals are not geometrically transformed; all
+channels are masked by the augmented Current occupancy. Version markers, source
+hashes, poses/calibration, all residual filenames and representative arrays are
+checked before training. Per-run symlinks supply the original folder names.
+
+The model is our `mfmos_motion` encoder/decoder with a three-class MOS head:
+6,604,931 parameters. Loss uses the original Float32 class-statistic accumulation,
+softmax/clamp/log/Double-NLL plus original Lovasz, with rank-local reduction.
+BatchNorm reproduces the actual local DDP fallback, with buffer broadcast off.
+Seed 1024, sampler seed 0, SGD .01/.9/.0001, one warmup epoch, decay .99,
+batch 8/GPU, no AMP/accumulation/clipping, train `drop_last=True`.
+
+Rank zero selects the best projected mean IoU on 4,064 validation scans
+(`drop_last=True`, matching author run 10578). Final evaluation reloads
+`best_mean_iou.pt`, uses all 4,071 validation scans and original author 3-class
+argmax/KNN (5/5/1/1). Point predictions, CSV/JSON and the unchanged official
+evaluator output are saved in the run's `evaluation/` folder. Ignore predictions
+on labeled pixels are counted explicitly. This uses 100 epochs and the modern
+v2 container; these remain deviations from the paper's 150-epoch protocol and
+old runtime. The exact unpublished ablation entry is not claimed reproduced.
+
+Start on the HPC:
+
+```bash
+cd /home_cu/s210891/LiDARSensorForecaster
+bash submit_train_mfmos_residual_reference_p2.sh
+```
+
+For the controlled comparison with job 11056, use the separate configuration
+that disables spatial scene augmentation in this repository's dataset adapter:
+
+```bash
+MF_REFERENCE_CONFIG=src/configs/mos_semanticKitti_residual_stack_mfmos_reference_no_spatial_aug.yaml \
+  bash submit_train_mfmos_residual_reference_p2.sh
+```
+
+It sets `mfmos_reference.spatial_augmentation: false` and uses the run name
+`MOS_residual_stack_mfmos_reference_no_spatial_aug_100ep`. Scans/labels receive
+no random translation, Y flip or point dropout, so they keep the geometry of
+the cached residuals. The eight fixed residual offsets, training selection,
+model, losses, BatchNorm, batch size, 100 epochs and evaluation are identical
+to the original reference configuration. The switch is recorded in run and
+checkpoint metadata. Both the separate MF-MOS repository and all vendored
+author sources remain unchanged. The original configuration keeps the prior
+augmentation behavior for comparison.
+
+The full launcher requests two A100 40GB GPUs on P2, 24 CPUs and 128GB RAM. The
+real-data smoke run 11054 used about 9.05 GiB of allocated training VRAM at
+batch 8 on one A100 40GB. The launcher
+snapshots sources/config, stages and hashes the existing v2 image, then runs an
+independent GPU forward/backward preflight before the real training process.
+`--smoke` instead requests one A100 40GB, two real train/validation batches and
+two point-evaluation frames. Logs are under
+`logs/mos/MOS_residual_stack_mfmos_reference[_smoke]_job-<id>/`, with CSV and
+TensorBoard in the timestamped child run. Slurm output is
+`logs/slurm/mfmos-residual-reference-<id>.out/.err`.
+
+Standalone evaluation uses `tools/evaluate_mfmos_residual_reference.py`
+(`--checkpoint`, `--output-dir`, optional `--dataset-root`). The historical binary
+benchmark's probability-threshold interface is not used for this three-class run.
+
+`tests/test_mfmos_residual_reference.py` checks original-module forward/backward
+parity, author loss/gradients, raw parser/augmentation parity, provenance failures,
+binary checkpoint compatibility, rank-zero validation under two-process DDP,
+checkpoint/resume and full official point evaluation on isolated fixture data.
+
+### Descriptive temporal-channel dependency analysis
+
+`tools/analyze_residual_temporal_channels.py` evaluates a fixed three-class
+ResidualStack checkpoint with 25 paired input conditions: full, zeroing each
+lag, replacing each lag by its nearest neighbor, individual lags, short/long
+groups, repeated single lags, and all-zero residuals. Current occupancy, point
+targets, model weights, BatchNorm evaluation state and original KNN stay fixed.
+It also records input gradients, absolute Gradient x Input and signed input-gate
+derivatives for the mean moving-versus-static logit margin on GT-moving pixels.
+
+Run `sbatch hpc/analyze_residual_temporal_channels_p2.slurm` on the HPC; an
+optional first argument selects another compatible checkpoint. The default is
+11771's best projected-mean-IoU checkpoint. The job uses one P2 A100 40GB and
+all 4,063 sequence-08 frames with offsets 1..8 available. Output goes to
+`logs/mos/temporal_channel_analysis_job-<id>/analysis/`: per-frame CSVs,
+manifest/model hashes, `results.json`, `summary.csv`, PNG and PDF. The script's
+`--summarize-only` regenerates summaries from saved per-frame results.
+
+These are descriptive observations: no bootstrap, CIs, p-values or model
+updates are performed. Positive IoU drops indicate worse performance under
+that particular intervention, not an independent additive channel contribution.
+Attribution shares describe local sensitivity, not percentages of accuracy.
+Residuals are already pairwise temporal comparisons, not raw historical scans.
+Matched retraining is needed to establish whether eight lags improve attainable
+performance over a single lag. Method selection and limitations are recorded in
+`experiments/history_usage/temporal_channel_methods_review.json`.
+
+### Siamese Current/History counterpart (job 9196)
+
+`tools/analyze_siamese_temporal_usage.py` applies the same descriptive approach
+to the confirmed raw-frame CA reference: `best_moving_iou.pt`, epoch 84, SHA256
+`465a77d94a4e167589039513f9621ab0ec6889904517d17b5de8724f33071952`.
+It accepts Current and one ego-motion-aligned History at lag 8, with normalized
+XYZ, range and intensity. It does not reinterpret the residual-stack job 9197
+as a Siamese model.
+
+Use `sbatch hpc/analyze_siamese_temporal_usage_p2.slurm` on the HPC. The job
+requests one P2 A100 40GB. Output is under
+`logs/mos/siamese_temporal_usage_job-<id>/analysis/`.
+The full baseline covers all 4,071 validation scans; paired comparisons and
+gradients use the 4,063 frames with a complete lag-8 history. Interventions zero
+normalized History values, invalidate its attention keys, replace History by
+Current or an unrelated donor, zero Current/both inputs, bypass CA, or mask
+encoded History/Current paths. Current feature masking includes every decoder
+skip; Current occupancy and all point labels remain fixed throughout.
+
+Binary KNN uses the historical evaluation's geometry and tie rule, sharing
+label-independent neighbor searches across conditions. Tests and the first
+real frame check parity against the unchanged original benchmark routine.
+The normal feature-bank probe is also checked against the original forward.
+Input Gradient x Input is saved by frame and feature, alongside bottleneck
+Gradient x Activation and current-skip sensitivities. All are measured in eval
+mode, avoiding artificial frame coupling through training-mode BatchNorm.
+No training, bootstrap, statistical significance claims or parameter updates
+are involved; checkpoint hashes are verified and model state hashes compared
+before/after. `--summarize-only` rebuilds JSON/CSV/PNG/PDF summaries.
+
 Two opt-in additions to the existing Current/History pipeline:
 
 | Configuration | Processing |

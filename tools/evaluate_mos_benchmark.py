@@ -175,6 +175,7 @@ def single_frame_input(scan, cfg, seq_dir, stem, return_projected_range: bool = 
 
 def temporal_input(scans, index, poses, cfg, history_init, e2e, return_projected_range: bool = False):
     from helper.mos_projection import projection_mode
+    from helper.mos_input import select_temporal_features
     lmnet = projection_mode(cfg) == 'lmnet'
     data, mp = cfg["mos_data_params"], cfg["model_params"]
     offsets = sorted({int(v) for v in data.get("previous_offsets", [3])}, reverse=True) if e2e else [int(data.get("previous_offset", 3))]
@@ -190,7 +191,7 @@ def temporal_input(scans, index, poses, cfg, history_init, e2e, return_projected
         previous = index - off
         missing_history = previous < 0
         if missing_history and lmnet:
-            features.append(torch.zeros((5 if 'intensity' in data.get('input_mode', '') else 4, h, w)))
+            features.append(torch.zeros((channel_count(data.get('input_mode', 'range_xyz')), h, w)))
             masks.append(torch.zeros((h, w), dtype=torch.bool))
             bootstrapped = True
             continue
@@ -208,7 +209,8 @@ def temporal_input(scans, index, poses, cfg, history_init, e2e, return_projected
             # project_range_features builds [x, y, z, range, (intensity)]
             # before normalization, so channel three is metres.
             current_raw_range = feature[3].numpy().copy()
-        feature = normalize_feature_tensor(feature, mask[0], normalization(cfg, data.get("input_mode", "range_xyz")))
+        mode = data.get("input_mode", "range_xyz")
+        feature = normalize_feature_tensor(select_temporal_features(feature, mode), mask[0], normalization(cfg, mode))
         features.append(feature)
         # E2E models require strictly negative past dt. Mark repeated scans as
         # absent history so their nominal dt cannot claim a real observation.
@@ -854,7 +856,8 @@ def main(argv=None):
         "dataset_root": str(root), "model": name, "input_mode": input_mode,
         "mfmos_residual": residual_spec if residual_only else None,
         "residual_ablation": args.residual_ablation,
-        "channel_names": (["x", "y", "z", "range", "intensity"] if "intensity" in input_mode else None),
+        "channel_names": (["range"] if input_mode == "range" else
+                          ["x", "y", "z", "range", "intensity"] if "intensity" in input_mode else None),
         "normalization": normalization(cfg, input_mode),
         "moving_threshold": args.moving_threshold,
         "threshold_sweep": ({"enabled": True, "selection_sequence": "08",
