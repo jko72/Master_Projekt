@@ -1,6 +1,9 @@
 """Intervention isolation, geometry parity, and feature-path consistency."""
 from pathlib import Path
+import json
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 import numpy as np
 import torch
@@ -49,15 +52,47 @@ class SiameseAnalysisTests(unittest.TestCase):
     def test_eval_feature_bank_and_input_gradients(self):
         torch.set_num_threads(2)
         cfg=yaml.safe_load((ROOT/'src/configs/mos_semanticKitti_temporal_e2e_mfmos_motion.yaml').read_text())
-        model=build_mos_model(cfg).eval().requires_grad_(False)
-        x=torch.randn(1,2,5,16,256,requires_grad=True)
-        valid=torch.ones(1,2,16,256,dtype=torch.bool);dt=torch.tensor([[-.8,0.]])
-        logits,bank=model(x,valid,dt,return_feature_bank=True)
-        torch.testing.assert_close(logits,model.feature_usage_probe(bank,'full'),rtol=0,atol=0)
-        gs=torch.autograd.grad((logits[:,1]-logits[:,0]).mean(),[x,bank['encoded'],*bank['current_skips']])
-        self.assertTrue(all(torch.isfinite(g).all() for g in gs))
-        for mode in ('mask_history','mask_current','bypass_temporal'):
-            with torch.no_grad():self.assertEqual(model.feature_usage_probe(bank,mode).shape,logits.shape)
+        for channels,mode in ((5,'range_xyz_intensity'),(1,'range')):
+            with self.subTest(channels=channels):
+                cfg['mos_model_params']['in_channels']=channels
+                cfg['mos_data_params']['input_mode']=mode
+                model=build_mos_model(cfg).eval().requires_grad_(False)
+                x=torch.randn(1,2,channels,16,256,requires_grad=True)
+                valid=torch.ones(1,2,16,256,dtype=torch.bool);dt=torch.tensor([[-.8,0.]])
+                logits,bank=model(x,valid,dt,return_feature_bank=True)
+                torch.testing.assert_close(logits,model.feature_usage_probe(bank,'full'),rtol=0,atol=0)
+                gs=torch.autograd.grad((logits[:,1]-logits[:,0]).mean(),[x,bank['encoded'],*bank['current_skips']])
+                self.assertTrue(all(torch.isfinite(g).all() for g in gs))
+                for probe in ('mask_history','mask_current','bypass_temporal'):
+                    with torch.no_grad():self.assertEqual(model.feature_usage_probe(bank,probe).shape,logits.shape)
+
+    def test_range_only_analysis_has_correct_channels_and_immutable_weights(self):
+        from test_mfmos_residual import make_fixture
+        from analyze_siamese_temporal_usage import analyze
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            make_fixture(root/'data')
+            cfg=yaml.safe_load((ROOT/'src/configs/mos_semanticKitti_temporal_e2e_mfmos_motion_range_only.yaml').read_text())
+            cfg['model_params'].update(grid_height=32,grid_width=256)
+            cfg['run_metadata']={'slurm_job_id':'fixture'}
+            model=build_mos_model(cfg)
+            checkpoint=root/'fixture.pt'
+            torch.save(dict(config=cfg,epoch=84,model_state_dict=model.state_dict()),checkpoint)
+            analyze(SimpleNamespace(checkpoint=checkpoint,output_dir=root/'analysis',seed=20261125,
+                allow_other_checkpoint=True,device='cpu',dataset_root=root/'data',max_frames=10,workers=0))
+            result=json.loads((root/'analysis/results.json').read_text())
+            manifest=json.loads((root/'analysis/manifest.json').read_text())
+            self.assertEqual(result['frames'],2)
+            self.assertEqual(result['baseline_all_frames']['frames'],10)
+            self.assertEqual(result['gradient_x_input']['feature_order'],['range'])
+            self.assertEqual(np.asarray(result['gradient_x_input']['absolute_sum']).shape,(2,1))
+            self.assertEqual(len(result['conditions']),10)
+            self.assertFalse(result['bootstrap_performed'])
+            self.assertEqual(manifest['model_hash_before'],manifest['model_hash_after'])
+            self.assertTrue(manifest['knn_matches_original'] and manifest['feature_probe_matches_original'])
+            header=(root/'analysis/gradients.csv').read_text().splitlines()[0]
+            self.assertIn('grad_input_abs_history_range',header)
+            self.assertNotIn('history_x',header)
 
 
 if __name__=='__main__':unittest.main()

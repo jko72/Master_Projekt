@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired frame/path interventions and Gradient x Input for Siamese CA job 9196.
+"""Paired frame/path interventions and Gradient x Input for Siamese CA.
 
 Same preprocessing and binary point KNN as its archived benchmark. No training,
 bootstrap, uncertainty intervals, changes to checkpoint or model source.
@@ -28,6 +28,7 @@ from helper.mos_knn_postprocess import knn_unproject_prediction
 from helper.siamese_temporal_analysis import (RAW_CONDITIONS, FEATURE_CONDITIONS, CONDITIONS,
     frame_intervention, many_point_predictions)
 from helper.temporal_channel_analysis import iou_from_counts
+from helper.mos_input import temporal_channel_names
 from mos_models import build_mos_model
 
 EXPECTED_SHA = '465a77d94a4e167589039513f9621ab0ec6889904517d17b5de8724f33071952'
@@ -69,14 +70,18 @@ def analyze(args):
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     torch.set_num_threads(2); torch.backends.cudnn.benchmark=False
     digest=sha(args.checkpoint)
-    if not args.allow_other_checkpoint and digest!=EXPECTED_SHA:
-        raise ValueError('Checkpoint differs from confirmed job 9196 reference')
+    expected_digest=getattr(args,'expected_checkpoint_sha256',None) or EXPECTED_SHA
+    if not args.allow_other_checkpoint and digest!=expected_digest:
+        raise ValueError('Checkpoint differs from the pinned reference SHA256')
     saved=torch.load(args.checkpoint,map_location='cpu',weights_only=False)
     cfg=copy.deepcopy(saved['config'])
     if (cfg['mos_model_params']['name']!='salsanext_temporal_e2e'
             or cfg['mos_data_params']['previous_offsets']!=[8]
-            or cfg['mos_data_params']['input_mode']!='range_xyz_intensity'):
-        raise ValueError('Expected Current/History XYZRI at offset 8')
+            or cfg['mos_data_params']['input_mode'] not in {'range','range_xyz_intensity'}):
+        raise ValueError('Expected Current/History range or XYZRI at offset 8')
+    feature_names=temporal_channel_names(cfg['mos_data_params']['input_mode'])
+    if cfg['mos_model_params']['in_channels']!=len(feature_names):
+        raise ValueError('Checkpoint channel count does not match its input mode')
     device=torch.device(args.device)
     model=build_mos_model(cfg).to(device).eval()
     model.load_state_dict(saved['model_state_dict'],strict=True); model.requires_grad_(False)
@@ -90,7 +95,8 @@ def analyze(args):
     loader=DataLoader(data,batch_size=1,shuffle=False,num_workers=args.workers,pin_memory=device.type=='cuda')
     manifest=dict(checkpoint=str(args.checkpoint),checkpoint_sha256=digest,checkpoint_epoch=saved['epoch'],
         training_job=cfg.get('run_metadata',{}).get('slurm_job_id'), architecture='Siamese Current/History with bottleneck Cross Attention',
-        frame_order=['history_t_minus_8','current_t'],input_features=['x','y','z','range','intensity'],
+        frame_order=['history_t_minus_8','current_t'],input_features=feature_names,
+        input_mode=cfg['mos_data_params']['input_mode'],
         input_normalization='checkpoint paper_normalization',torch=str(torch.__version__),numpy=np.__version__,
         gpu=torch.cuda.get_device_name(device) if device.type=='cuda' else None,
         frames=len(data),primary_min_frame=8,baseline_includes_missing_history_frames=True,
@@ -108,7 +114,7 @@ def analyze(args):
     (args.output_dir/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     fields=['frame','condition','tp','fp','fn','tn','probability_l1_valid','probability_l1_moving','donor_frame']
     gf=['frame','moving_pixels','margin_score']+[f'{kind}_{t}_{c}' for kind in ('grad_abs','grad_input_abs','gate_signed')
-        for t in ('history','current') for c in ('x','y','z','range','intensity')]
+        for t in ('history','current') for c in feature_names]
     gf += ['bottleneck_history_gxa','bottleneck_current_gxa']+[f'current_skip{k}_gxa' for k in range(4)]
     started=time.monotonic();checked=False
     with (args.output_dir/'per_frame.csv').open('w') as fh,(args.output_dir/'gradients.csv').open('w') as gh:
@@ -161,7 +167,7 @@ def analyze(args):
                 skips=[float((s.detach()*g).abs().sum()) for s,g in zip(graph['current_skips'],grads[2:])]
                 gw.writerow(dict(zip(gf,[i,int(moving.sum()),float(score.detach()),*attr,*bottleneck,*skips])))
             elif i>=8:
-                gw.writerow(dict(zip(gf,[i,0,float('nan'),*([float('nan')]*36)])))
+                gw.writerow(dict(zip(gf,[i,0,float('nan'),*([float('nan')]*(len(gf)-3))])))
             if i==0 or (i+1)%100==0:
                 fh.flush();gh.flush()
                 print(f'[siamese-usage] {i+1}/{len(data)} frames; {time.monotonic()-started:.1f}s',flush=True)
@@ -175,6 +181,8 @@ def analyze(args):
 
 
 def summarize(output):
+    manifest=json.loads((output/'manifest.json').read_text())
+    feature_names=manifest['input_features']
     rows=list(csv.DictReader((output/'per_frame.csv').open()))
     gradients=list(csv.DictReader((output/'gradients.csv').open()))
     frames=sorted({int(r['frame']) for r in rows if int(r['frame'])>=8})
@@ -200,15 +208,17 @@ def summarize(output):
         recall=float(totals[j,0]/max(totals[j,0]+totals[j,2],1)),
         mean_frame_probability_l1=float(np.mean(changes[name]))) for j,name in enumerate(CONDITIONS)}
     active=[r for r in gradients if int(r['moving_pixels'])>0]
-    attr=np.array([[float(r[f'grad_input_abs_{t}_{c}']) for t in ('history','current') for c in ('x','y','z','range','intensity')] for r in active])
+    attr=np.array([[float(r[f'grad_input_abs_{t}_{c}']) for t in ('history','current') for c in feature_names] for r in active])
     if not np.isfinite(attr).all() or not len(active):raise ValueError('Invalid gradient results')
-    a=attr.sum(0).reshape(2,5)
+    a=attr.sum(0).reshape(2,len(feature_names))
     b=np.array([[float(r[f'bottleneck_{t}_gxa']) for t in ('history','current')] for r in active]).sum(0)
-    result=dict(frames=len(frames),frame_range=[min(frames),max(frames)],conditions=conditions,
+    result=dict(training_job=manifest.get('training_job'),checkpoint_epoch=manifest.get('checkpoint_epoch'),
+        input_mode=manifest.get('input_mode'),
+        frames=len(frames),frame_range=[min(frames),max(frames)],conditions=conditions,
         baseline_all_frames=dict(frames=sum(r['condition']=='full' for r in rows),
             moving_iou=float(iou_from_counts(all_full)),counts=all_full.tolist()),
         gradient_frames_with_moving=len(active),gradient_x_input=dict(frame_order=['history_t_minus_8','current_t'],
-            feature_order=['x','y','z','range','intensity'],absolute_sum=a.tolist(),
+            feature_order=feature_names,absolute_sum=a.tolist(),
             frame_share=(a.sum(1)/a.sum()).tolist(),frame_feature_share=(a/a.sum()).tolist(),
             bottleneck_frame_share=(b/b.sum()).tolist(),bottleneck_absolute_sum=b.tolist()),
         bootstrap_performed=False,interpretation='Local sensitivity shares are not fractions of performance; intervention effects are descriptive and replacement dependent')
@@ -236,7 +246,8 @@ def plot(result,output):
         ax.bar(['History t-8','Current'],np.maximum(a,1e-12),color=['#e58c31','#2378af'])
         ax.set(yscale='log',ylabel='Absolute sensitivity share (%)',title=title)
         for i,v in enumerate(a):ax.text(i,max(v,1e-12)*1.3,f'{v:.5g}%',ha='center')
-    fig.suptitle('Job 9196, epoch 84; sequence 08, complete history; no retraining or bootstrap')
+    fig.suptitle(f"Job {result.get('training_job')}, epoch {result.get('checkpoint_epoch')}; "
+                 'sequence 08, complete history; no retraining or bootstrap')
     for suffix in ('png','pdf'):fig.savefig(output/f'siamese_temporal_usage.{suffix}',dpi=180)
     plt.close(fig)
 
@@ -251,6 +262,7 @@ if __name__=='__main__':
     p.add_argument('--max-frames',type=int,default=0)
     p.add_argument('--seed',type=int,default=20261125)
     p.add_argument('--allow-other-checkpoint',action='store_true')
+    p.add_argument('--expected-checkpoint-sha256',help='Pin a different confirmed checkpoint; default is job 9196')
     p.add_argument('--summarize-only',action='store_true')
     args=p.parse_args()
     if args.summarize_only:summarize(args.output_dir)
