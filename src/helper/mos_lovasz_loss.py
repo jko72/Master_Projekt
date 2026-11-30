@@ -122,7 +122,7 @@ class MOSCrossEntropyLovasz(nn.CrossEntropyLoss):
 
 def loss_components(criterion, logits, target):
     """Keep native CrossEntropyLoss unchanged for legacy CE-only experiments."""
-    if isinstance(criterion, MOSCrossEntropyLovasz):
+    if isinstance(criterion, MOSCrossEntropyLovasz) or getattr(criterion, 'author_rank_local_reduction', False):
         return criterion.components(logits, target)
     ce = criterion(logits, target)
     return dict(loss_ce=ce, loss_lovasz=ce.detach().new_zeros(()), loss_total=ce)

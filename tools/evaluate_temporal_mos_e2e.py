@@ -20,6 +20,7 @@ from helper.mos_eval_utils import add_counts, compute_counts_from_pred_target, e
 from mos_models import build_mos_model
 from helper.mos_input import normalization
 from train_temporal_mos_e2e import check_splits, make_criterion, make_loader
+from helper.mfmos_residual import is_residual_model
 
 
 def apply_history_mode(x, valid, mode):
@@ -38,6 +39,9 @@ def apply_history_mode(x, valid, mode):
 
 
 def evaluate(model, loader, criterion, device, history_mode="normal", max_batches=None):
+    from mos_models.salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
+    if isinstance(model, (SalsaNextResidualStack, SalsaNextResidualAttention)) and history_mode != 'normal':
+        raise ValueError('Temporal history modes do not apply to current-anchored residual sets')
     model.eval()
     counts, total_loss, samples, seconds = empty_counts(), 0.0, 0, 0.0
     if device.type == "cuda":
@@ -90,7 +94,7 @@ def main():
     device = torch.device(args.device)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = payload["config"]
-    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e":
+    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e" and not is_residual_model(cfg):
         raise ValueError("Checkpoint is not a temporal E2E MOS run")
     check_splits(cfg["mos_data_params"])
     model = build_mos_model(cfg)
@@ -99,8 +103,12 @@ def main():
     # Evaluation also supports --split=train: never augment evaluation inputs.
     eval_cfg = deepcopy(cfg)
     eval_cfg["mos_augmentation"] = {"enabled": False}
+    if 'temporal_offset_sampling' in eval_cfg['mos_data_params']:
+        eval_cfg['mos_data_params']['temporal_offset_sampling']['enabled'] = False
     # Keep model construction strict while requesting the established MOS-only dataset tuple.
     eval_cfg['mos_auxiliary'] = {'enabled': False}
+    if is_residual_model(cfg):
+        eval_cfg['mos_data_params']['mfmos_residual']['evaluation_only'] = True
     loader = make_loader(eval_cfg, args.split, args.batch_size, args.num_workers, device)
     result = evaluate(model, loader, make_criterion(cfg, device), device, args.history_mode, args.max_batches)
     result = {"split": args.split, "history_mode": args.history_mode,

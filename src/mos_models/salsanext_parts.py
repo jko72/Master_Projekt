@@ -6,6 +6,8 @@ from typing import Mapping, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
+from helper.mos_backbone import validate_variant, validate_grid
+
 
 class ResContextBlock(nn.Module):
     def __init__(self, in_filters: int, out_filters: int):
@@ -47,6 +49,8 @@ class ResBlock(nn.Module):
         stride: int = 1,
         pooling: bool = True,
         drop_out: bool = True,
+        pool_stride=2,
+        pool_padding=1,
     ):
         super().__init__()
         self.pooling = bool(pooling)
@@ -73,7 +77,7 @@ class ResBlock(nn.Module):
 
         self.dropout = nn.Dropout2d(p=float(dropout_rate))
         if self.pooling:
-            self.pool = nn.AvgPool2d(kernel_size=kernel_size, stride=2, padding=1)
+            self.pool = nn.AvgPool2d(kernel_size=kernel_size, stride=pool_stride, padding=pool_padding)
 
     def forward(self, x: torch.Tensor):
         shortcut = self.conv1(x)
@@ -112,16 +116,27 @@ class ResBlock(nn.Module):
         return res_b
 
 
+class RectangularPixelShuffle(nn.Module):
+    """Same channel ordering as MF-MOS BaseBlocks.pixelshuffle(x, (2, 4))."""
+    def forward(self, x):
+        b, c, h, w = x.shape
+        return x.reshape(b, c // 8, 2, 4, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 8, h * 2, w * 4)
+
+
 class UpBlock(nn.Module):
-    def __init__(self, in_filters: int, out_filters: int, dropout_rate: float, drop_out: bool = True):
+    def __init__(self, in_filters: int, out_filters: int, dropout_rate: float, drop_out: bool = True,
+                 upsample_factor=(2, 2)):
         super().__init__()
         self.drop_out = bool(drop_out)
 
-        self.pixel_shuffle = nn.PixelShuffle(2)
+        if upsample_factor not in ((2, 2), (2, 4)):
+            raise ValueError('upsample_factor must be (2,2) or (2,4)')
+        self.pixel_shuffle = nn.PixelShuffle(2) if upsample_factor == (2, 2) else RectangularPixelShuffle()
         self.dropout1 = nn.Dropout2d(p=float(dropout_rate))
         self.dropout2 = nn.Dropout2d(p=float(dropout_rate))
 
-        self.conv1 = nn.Conv2d(in_filters // 4 + 2 * out_filters, out_filters, (3, 3), padding=1)
+        self.conv1 = nn.Conv2d(in_filters // (upsample_factor[0] * upsample_factor[1]) + 2 * out_filters,
+                               out_filters, (3, 3), padding=1)
         self.act1 = nn.LeakyReLU()
         self.bn1 = nn.BatchNorm2d(out_filters)
 
@@ -171,25 +186,32 @@ class UpBlock(nn.Module):
 
 
 class SalsaNextEncoder(nn.Module):
-    def __init__(self, in_channels: int, dropout: float = 0.2):
+    def __init__(self, in_channels: int, dropout: float = 0.2, backbone_variant='legacy'):
         super().__init__()
         self.in_channels = int(in_channels)
         self.dropout = float(dropout)
+        self.backbone_variant = validate_variant(backbone_variant)
 
         self.down_cntx = ResContextBlock(self.in_channels, 32)
-        self.down_cntx2 = ResContextBlock(32, 32)
-        self.down_cntx3 = ResContextBlock(32, 32)
+        if self.backbone_variant == 'legacy':
+            self.down_cntx2 = ResContextBlock(32, 32)
+            self.down_cntx3 = ResContextBlock(32, 32)
 
-        self.res_block1 = ResBlock(32, 2 * 32, self.dropout, pooling=True, drop_out=False)
-        self.res_block2 = ResBlock(2 * 32, 2 * 2 * 32, self.dropout, pooling=True)
-        self.res_block3 = ResBlock(2 * 2 * 32, 2 * 4 * 32, self.dropout, pooling=True)
-        self.res_block4 = ResBlock(2 * 4 * 32, 2 * 4 * 32, self.dropout, pooling=True)
+        pool = (dict(kernel_size=(2, 4), pool_stride=(2, 4), pool_padding=0)
+                if self.backbone_variant == 'mfmos_motion' else {})
+        self.res_block1 = ResBlock(32, 2 * 32, self.dropout, pooling=True, drop_out=False, **pool)
+        self.res_block2 = ResBlock(2 * 32, 2 * 2 * 32, self.dropout, pooling=True, **pool)
+        self.res_block3 = ResBlock(2 * 2 * 32, 2 * 4 * 32, self.dropout, pooling=True, **pool)
+        self.res_block4 = ResBlock(2 * 4 * 32, 2 * 4 * 32, self.dropout, pooling=True, **pool)
         self.res_block5 = ResBlock(2 * 4 * 32, 2 * 4 * 32, self.dropout, pooling=False)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if self.backbone_variant == 'mfmos_motion':
+            validate_grid(*x.shape[-2:], self.backbone_variant)
         down_cntx = self.down_cntx(x)
-        down_cntx = self.down_cntx2(down_cntx)
-        down_cntx = self.down_cntx3(down_cntx)
+        if self.backbone_variant == 'legacy':
+            down_cntx = self.down_cntx2(down_cntx)
+            down_cntx = self.down_cntx3(down_cntx)
 
         down0c, down0b = self.res_block1(down_cntx)
         down1c, down1b = self.res_block2(down0c)
@@ -202,15 +224,17 @@ class SalsaNextEncoder(nn.Module):
 
 
 class SalsaNextDecoder(nn.Module):
-    def __init__(self, num_classes: int = 2, dropout: float = 0.2):
+    def __init__(self, num_classes: int = 2, dropout: float = 0.2, backbone_variant='legacy'):
         super().__init__()
         self.num_classes = int(num_classes)
         self.dropout = float(dropout)
+        self.backbone_variant = validate_variant(backbone_variant)
+        up = (2, 4) if self.backbone_variant == 'mfmos_motion' else (2, 2)
 
-        self.up_block1 = UpBlock(2 * 4 * 32, 4 * 32, self.dropout)
-        self.up_block2 = UpBlock(4 * 32, 4 * 32, self.dropout)
-        self.up_block3 = UpBlock(4 * 32, 2 * 32, self.dropout)
-        self.up_block4 = UpBlock(2 * 32, 32, self.dropout, drop_out=False)
+        self.up_block1 = UpBlock(2 * 4 * 32, 4 * 32, self.dropout, upsample_factor=up)
+        self.up_block2 = UpBlock(4 * 32, 4 * 32, self.dropout, upsample_factor=up)
+        self.up_block3 = UpBlock(4 * 32, 2 * 32, self.dropout, upsample_factor=up)
+        self.up_block4 = UpBlock(2 * 32, 32, self.dropout, drop_out=False, upsample_factor=up)
         self.logits = nn.Conv2d(32, self.num_classes, kernel_size=1)
 
     def forward(

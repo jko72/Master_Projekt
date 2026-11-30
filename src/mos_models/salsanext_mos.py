@@ -46,14 +46,17 @@ def _strip_decoder_head(
 
 
 class SalsaNextMOS(nn.Module):
-    def __init__(self, in_channels: int = 2, num_classes: int = 2, dropout: float = 0.2):
+    def __init__(self, in_channels: int = 2, num_classes: int = 2, dropout: float = 0.2,
+                 backbone_variant='legacy'):
         super().__init__()
         self.in_channels = int(in_channels)
         self.num_classes = int(num_classes)
         self.dropout = float(dropout)
 
-        self.encoder = SalsaNextEncoder(in_channels=self.in_channels, dropout=self.dropout)
-        self.decoder = SalsaNextDecoder(num_classes=self.num_classes, dropout=self.dropout)
+        self.encoder = SalsaNextEncoder(in_channels=self.in_channels, dropout=self.dropout,
+                                       backbone_variant=backbone_variant)
+        self.decoder = SalsaNextDecoder(num_classes=self.num_classes, dropout=self.dropout,
+                                       backbone_variant=backbone_variant)
 
     def _prepare_input(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim == 5:

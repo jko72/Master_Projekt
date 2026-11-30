@@ -1,0 +1,105 @@
+# MF-MOS Motion blocks: one context block, 2x4 pooling and pixelshuffle.
+# Geometry augmentation off; temporal residual-group sampling is independent.
+# Same optimizer/microbatch protocol across these three backbone comparisons.
+dataset_path: /hpc/SemanticKitti/dataset/sequences
+model_params:
+  grid_height: 64
+  grid_width: 2048
+  FOV_UP: 3.0
+  FOV_DOWN: -25.0
+  min_range: 0.0
+  max_range: null
+mos_data_params:
+  input_mode: range_xyz_intensity
+  normalization: paper_normalization
+  previous_offsets:
+  - 8
+  scan_rate_hz: 10.0
+  mos_label_folder: mos_labels_2048_lmnet_v1
+  ignore_index: -1
+  train_sequences:
+  - '00'
+  - '01'
+  - '02'
+  - '03'
+  - '04'
+  - '05'
+  - '06'
+  - '07'
+  - 09
+  - '10'
+  val_sequences:
+  - 08
+  test_sequences:
+  - '11'
+  - '12'
+  - '13'
+  - '14'
+  - '15'
+  - '16'
+  - '17'
+  - '18'
+  - '19'
+  - '20'
+  - '21'
+  projection_mode: lmnet
+  alignment_version: lmnet_v1
+  online_validation_labels: true
+mos_model_params:
+  name: salsanext_temporal_e2e
+  in_channels: 5
+  num_classes: 2
+  dropout: 0.2
+  attention_heads: 8
+  radius: 1
+  compare_channels: 64
+  fusion: bottleneck_only
+  backbone_variant: mfmos_motion
+mos_label_params:
+  enabled: false
+  mode: precompute
+  folder_name: mos_labels_2048_lmnet_v1
+  ignore_index: -1
+  static_index: 0
+  moving_index: 1
+  overwrite: false
+  min_range: 0.0
+  max_range: null
+  label_mapping: semantickitti_mos
+mos_train_params:
+  # Train-mode feature ablations and true backward gradients; no extra optimization.
+  temporal_usage_tracking:
+    enabled: true
+    every_n_batches: 100
+  loss:
+    type: ce_lovasz
+    lovasz_weight: 1.0
+    lovasz_classes: present
+    lovasz_per_image: false
+  seed: 42
+  deterministic: false
+  epochs: 100
+  batch_size: 8
+  num_workers: 2
+  optimizer: sgd
+  learning_rate: 0.01
+  weight_decay: 0.0001
+  scheduler: lmnet
+  write_sample_logs: false
+  clip_grad_norm: 0.0
+  static_class_weight: 1.0209899532210003
+  moving_class_weight: 296.43707590294014
+  gradient_accumulation: 1
+  amp: false
+  amp_dtype: float16
+  pretrained_path: null
+  momentum: 0.9
+  warmup_epochs: 1
+  lr_decay_per_epoch: 0.99
+  checkpoint_metric: mean_iou
+mos_log_params:
+  log_root: /hpc/logs/mos
+  run_name: MOS_temporal_e2e_mfmos_motion_100ep
+  use_tensorboard: true
+mos_augmentation:
+  mode: none

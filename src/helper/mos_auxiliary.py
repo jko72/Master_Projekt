@@ -28,6 +28,10 @@ def semantic_model_settings(cfg):
     """
     params = normalized_semantic_model_params(cfg.get('mos_model_params'))
     branch, fusion = params['movable_branch'], params['semantic_fusion']
+    auxiliary = validate_auxiliary_config(cfg)
+    if auxiliary['enabled'] and auxiliary.get('implementation') == 'mfmos':
+        if branch != 'shared_decoder' or fusion != 'none':
+            raise ValueError('MF-MOS mode cannot be combined with the old Movable head/gate options')
     if branch not in ('shared_decoder', 'current_bottleneck'):
         raise ValueError('mos_model_params.movable_branch must be shared_decoder or current_bottleneck')
     if fusion not in ('none', 'bottleneck_gate'):
@@ -53,10 +57,13 @@ def auxiliary_settings(value=None):
         return item
 
     value = mapping({} if value is None else value,
-                    ('enabled', 'task', 'loss_weight', 'movable', 'residual', 'inference'), 'mos_auxiliary')
+                    ('enabled', 'task', 'loss_weight', 'movable', 'residual', 'inference', 'implementation'), 'mos_auxiliary')
     enabled = value.get('enabled', False)
     if not isinstance(enabled, bool):
         raise ValueError('mos_auxiliary.enabled must be boolean')
+    implementation = value.get('implementation', 'legacy')
+    if implementation not in ('legacy', 'mfmos'):
+        raise ValueError('mos_auxiliary.implementation must be legacy or mfmos')
     task = value.get('task', 'movable')
     if task not in ('movable', 'residual'):
         raise ValueError('mos_auxiliary.task must be movable or residual')
@@ -65,6 +72,23 @@ def auxiliary_settings(value=None):
     weight = value.get('loss_weight', 0.3 if task == 'residual' else 1.0)
     if isinstance(weight, bool) or not isinstance(weight, Real) or not math.isfinite(weight) or weight < 0:
         raise ValueError('mos_auxiliary.loss_weight must be finite and nonnegative')
+    if implementation == 'mfmos':
+        from helper.mfmos_movable import author_movable_weights
+        if task != 'movable' or weight != 1.0 or 'residual' in value:
+            raise ValueError('MF-MOS implementation requires task=movable and loss_weight=1')
+        movable = mapping(value.get('movable', {}), ('class_weights', 'loss', 'ignore_index'), 'movable')
+        expected = author_movable_weights().tolist()
+        if movable.get('class_weights', expected) != expected or movable.get('ignore_index', 0) != 0:
+            raise ValueError('MF-MOS Movable uses the original three-class weights and ignore=0')
+        loss = loss_settings(movable.get('loss', {'type': 'ce_lovasz'}))
+        if loss != loss_settings(dict(type='ce_lovasz')):
+            raise ValueError('MF-MOS implementation requires unmodified CE+Lovasz settings')
+        inference = mapping(value.get('inference', {}), ('use_auxiliary_output',), 'inference')
+        if inference.get('use_auxiliary_output', False) is not False:
+            raise ValueError('Movable predictions are not a MOS postfilter')
+        return dict(enabled=enabled, task='movable', implementation='mfmos', loss_weight=1.,
+                    movable=dict(class_weights=expected, ignore_index=0, loss=loss),
+                    inference=dict(use_auxiliary_output=False))
     movable = mapping(value.get('movable', {}), ('class_weights', 'loss', 'ignore_index'), 'movable')
     weights = movable.get('class_weights', list(MOVABLE_WEIGHTS))
     if not isinstance(weights, (list, tuple)) or len(weights) != 2 or any(
@@ -105,6 +129,20 @@ def auxiliary_settings(value=None):
 
 def validate_auxiliary_config(cfg):
     settings = auxiliary_settings(cfg.get('mos_auxiliary'))
+    if settings['enabled'] and settings.get('implementation') == 'mfmos':
+        p = cfg.get('mos_model_params', {})
+        if (p.get('name') != 'salsanext_temporal_e2e' or p.get('backbone_variant') != 'mfmos_motion'
+                or p.get('in_channels') != 5 or p.get('num_classes', 2) != 2
+                or p.get('temporal_fusion', 'cross_attention') != 'cross_attention'
+                or p.get('temporal_skip2', False) or float(p.get('dropout', .1)) != .2):
+            raise ValueError('MF-MOS Movable requires binary XYZRI mfmos_motion CA, dropout=.2, no Skip2')
+        data = cfg.get('mos_data_params')
+        if data is not None and (data.get('input_mode') != 'range_xyz_intensity'
+                or data.get('normalization') != 'paper_normalization' or data.get('projection_mode') != 'lmnet'):
+            raise ValueError('MF-MOS Movable requires LMNet XYZRI with paper_normalization')
+        train = cfg.get('mos_train_params', {})
+        if train.get('pretrained_path') is not None or train.get('amp', False):
+            raise ValueError('Initial MF-MOS Movable protocol requires scratch training without AMP')
     if settings['enabled'] and settings['task'] == 'residual':
         from helper.mos_projection import projection_mode
         data = cfg.get('mos_data_params', {})
@@ -123,6 +161,10 @@ def attach_auxiliary_criterion(criterion, cfg, device):
     settings = validate_auxiliary_config(cfg)
     if settings['enabled']:
         criterion.auxiliary_loss_weight = settings['loss_weight']
+        if settings.get('implementation') == 'mfmos':
+            from helper.mfmos_movable import MFMOSMovableLoss
+            criterion.movable_criterion = MFMOSMovableLoss().to(device)
+            return criterion
         if settings['task'] == 'residual':
             from helper.mos_residual_auxiliary import MaskedResidualSmoothL1
             criterion.residual_criterion = MaskedResidualSmoothL1(settings['residual']['beta'])
@@ -143,6 +185,8 @@ def corrected_task_loss(criterion, components, target):
     global supervision stays differentiably zero and participates in DDP.
     """
     ce = components['loss_ce']
+    if getattr(criterion, 'author_rank_local_reduction', False):
+        return components['loss_total']
     if dist.is_available() and dist.is_initialized():
         valid = target != -1
         local_weight = criterion.weight[target[valid]].sum() if criterion.weight is not None else valid.sum()

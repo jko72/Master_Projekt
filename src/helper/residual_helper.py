@@ -54,7 +54,8 @@ def project_range_for_residual(points_xyzi, cfg) -> np.ndarray:
     return rng
 
 
-def compute_residual_image(current_scan, past_scan, current_pose, past_pose, cfg, offset) -> np.ndarray:
+def compute_residual_image(current_scan, past_scan, current_pose, past_pose, cfg, offset,
+                           return_valid=False, current_range=None) -> np.ndarray:
     _ = offset  # Documented by caller; computation uses explicit past frame already.
     rp = cfg["residual_params"]
     invalid_value = np.float32(rp.get("invalid_value", 0.0))
@@ -74,7 +75,8 @@ def compute_residual_image(current_scan, past_scan, current_pose, past_pose, cfg
     past_scan_in_current = transform_points(past_scan, T)
 
     # IMPORTANT: keep projection identical to current pipeline (same function + FoV + grid).
-    current_range = project_range_for_residual(current_scan, cfg)
+    if current_range is None:
+        current_range = project_range_for_residual(current_scan, cfg)
     past_range_warped = project_range_for_residual(past_scan_in_current, cfg)
 
     valid_mask = (
@@ -90,7 +92,7 @@ def compute_residual_image(current_scan, past_scan, current_pose, past_pose, cfg
             diff = diff / denom
         residual[valid_mask] = diff.astype(np.float32)
 
-    return residual
+    return (residual, valid_mask) if return_valid else residual
 
 
 def residual_path_for_frame(seq_dir, frame_stem, offset, cfg) -> str:

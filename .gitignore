@@ -45,3 +45,24 @@ Master_Projekt_Results/
 presentation_assets/
 docs/
 
+# Reviewable MF-MOS additions (override local .git/info/exclude patterns).
+!src/configs/mos_semanticKitti_mfmos_residual_stack.yaml
+!src/configs/mos_semanticKitti_mfmos_residual_attention.yaml
+!prepare_mfmos_residuals_p1.slurm
+!train_mfmos_residuals_2gpu.slurm
+!submit_prepare_mfmos_residuals_p1.sh
+!submit_train_mfmos_residuals_2gpu.sh
+!check_tmp_p2.slurm
+!prepare_mfmos_residuals_p2.slurm
+!submit_prepare_mfmos_residuals_p2.sh
+!src/configs/mos_semanticKitti_residual_stack_mfmos_motion.yaml
+!src/configs/mos_semanticKitti_residual_attention_mfmos_motion.yaml
+!src/configs/mos_semanticKitti_temporal_e2e_mfmos_motion.yaml
+!hpc/history_testbed_p2.slurm
+!submit_history_testbed.sh
+!submit_history_controls.sh
+
+# Lokale Startskripte und Experimentdateien nicht neu in Git aufnehmen.
+*.sh
+*.slurm
+/experiments/

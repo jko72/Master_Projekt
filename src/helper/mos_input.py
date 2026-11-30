@@ -26,11 +26,12 @@ def normalization(cfg, mode):
     method = value.get("mode", "none")
     if method not in {"none", "intensity_only", "paper_normalization"}:
         raise ValueError(f"Unsupported MOS normalization mode: {method}")
-    if method != "none" and "intensity" not in mode:
+    if method != "none" and "intensity" not in mode and not (method == "paper_normalization" and mode == "range"):
         raise ValueError(f"Normalization {method} requires an intensity input mode")
     if method == "none":
         return {"mode": method, "mean": {}, "std": {}}
-    names = ("intensity",) if method == "intensity_only" else BASE_CHANNELS
+    names = (("intensity",) if method == "intensity_only" else
+             ("range",) if mode == "range" else BASE_CHANNELS)
     mean = {name: float(value.get("mean", {}).get(name, PAPER_MEAN[name])) for name in names}
     std = {name: float(value.get("std", {}).get(name, PAPER_STD[name])) for name in names}
     if any(not np.isfinite(mean[n]) or not np.isfinite(std[n]) or std[n] <= 0 for n in names):
@@ -47,12 +48,32 @@ def normalize_channels(channels, names, valid, spec):
     return channels
 
 
+def temporal_channel_names(mode):
+    """Names of model-visible temporal channels, in tensor order."""
+    if mode == 'range':
+        return ['range']
+    if mode in {'range_xyz', 'range_xyz_intensity'}:
+        return list(BASE_CHANNELS[:channel_count(mode)])
+    raise ValueError(f'Unsupported temporal input_mode={mode!r}')
+
+
+def select_temporal_features(feature, mode):
+    """Select model inputs from the shared raw XYZR(I) projection.
+
+    Keep full geometry through projection/augmentation; remove XYZ before
+    normalization and the encoder when the experiment requests only range.
+    """
+    temporal_channel_names(mode)
+    return feature[3:4] if mode == 'range' else feature
+
+
 def normalize_feature_tensor(feature, valid, spec):
-    """Normalize [C,H,W] XYZR(I) features after projection."""
+    """Normalize [C,H,W] range-only or XYZR(I) features after projection."""
     if spec["mode"] == "none":
         return feature
     feature = feature.clone()
-    for index, name in enumerate(BASE_CHANNELS[:feature.shape[0]]):
+    names = ('range',) if feature.shape[0] == 1 else BASE_CHANNELS[:feature.shape[0]]
+    for index, name in enumerate(names):
         if name in spec["mean"]:
             feature[index] = (feature[index] - spec["mean"][name]) / spec["std"][name]
     return feature.masked_fill(~valid.bool(), 0)
