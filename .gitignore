@@ -8,6 +8,7 @@ __pycache__/
 logs/
 LidarGaussianVideoView/logs/
 LidarGaussianVideoView/
+HPC_logs_reference/
 *.log
 *.out
 *.err
@@ -66,3 +67,7 @@ docs/
 *.sh
 *.slurm
 /experiments/
+
+# Lokale Berichte und Ergebnistabellen im Repository-Root.
+/*.csv
+/*.md
