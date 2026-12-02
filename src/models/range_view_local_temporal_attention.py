@@ -55,7 +55,7 @@ class LocalHistoricalAttention(nn.Module):
     def forward(self, current: torch.Tensor, history: torch.Tensor,
                 current_valid: torch.Tensor, history_valid: torch.Tensor,
                 history_dt: torch.Tensor, return_diagnostics: bool = False,
-                residual_offset_diagnostics: bool = False):
+                residual_offset_diagnostics: bool = False, *, delta_only: bool = False):
         b, c, h, w = current.shape
         if history.ndim != 5 or history.shape[0] != b or history.shape[2:] != (c, h, w):
             raise ValueError("history must be [B,T-1,C,H,W] matching current")
@@ -101,6 +101,8 @@ class LocalHistoricalAttention(nn.Module):
                            entropy[..., None]), dim=-1)
         change_input = torch.cat((context.float(), difference, stats), dim=-1)
         delta = self.change(change_input.transpose(1, 2).reshape(b, -1, h, w).to(current.dtype))
+        if delta_only:
+            return delta
         fused = current + self.gamma.to(current.dtype) * delta * current_valid.to(current.dtype)
         if not return_diagnostics:
             return fused
