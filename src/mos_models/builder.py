@@ -4,6 +4,7 @@ from .mos_unet import MOSUNetSmall
 from .salsanext_mos import SalsaNextMOS
 from .salsanext_temporal_mos import SalsaNextTemporalMOS
 from .salsanext_temporal_e2e import SalsaNextTemporalE2E
+from .salsanext_temporal_delta import MODEL_NAME as DELTA_MODEL, SalsaNextTemporalDelta, validate_delta_config
 
 
 def build_mos_model(cfg):
@@ -40,6 +41,11 @@ def build_mos_model(cfg):
     base_channels = int(params.get("base_channels", 32))
     dropout = float(params.get("dropout", 0.1))
     norm = str(params.get("norm", "batch"))
+
+    if name == DELTA_MODEL:
+        validate_delta_config(cfg)
+        return SalsaNextTemporalDelta(dropout, int(params.get('attention_heads', 8)),
+                                      params.get('radius', 2), int(params.get('compare_channels', 64)))
 
     if name == "unet_small":
         return MOSUNetSmall(

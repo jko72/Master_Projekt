@@ -236,7 +236,8 @@ def load_adapter(path, device):
     if not isinstance(cfg, dict) or "mos_model_params" not in cfg:
         raise ValueError("Checkpoint lacks a MOS config")
     name = cfg["mos_model_params"].get("name")
-    if name not in {"salsanext_mos", "salsanext", "salsanext_temporal_mos", "salsanext_temporal_e2e", "unet_small"} and not is_residual_model(cfg):
+    if name not in {"salsanext_mos", "salsanext", "salsanext_temporal_mos", "salsanext_temporal_e2e",
+                    "salsanext_temporal_delta", "unet_small"} and not is_residual_model(cfg):
         raise ValueError(f"Unsupported benchmark model: {name}")
     mode = cfg["mos_data_params"].get("input_mode", "range_residual")
     expected = channel_count(mode, cfg["mos_data_params"].get("residual_offsets", [1]))
@@ -272,9 +273,13 @@ TEMPORAL_ABLATIONS = ('none', 'mask_history', 'bypass_temporal')
 def temporal_ablation_metadata(model, mode='none', disable_semantic_gate=False):
     """Describe a runtime intervention after strict loading, without touching weights."""
     from mos_models.salsanext_temporal_e2e import SalsaNextTemporalE2E
+    from mos_models.salsanext_temporal_delta import SalsaNextTemporalDelta
     if mode not in TEMPORAL_ABLATIONS:
         raise ValueError(f'Unknown temporal ablation: {mode}')
-    supported = isinstance(model, SalsaNextTemporalE2E)
+    direct_delta = isinstance(model, SalsaNextTemporalDelta)
+    if direct_delta and mode == 'bypass_temporal':
+        raise ValueError('The direct delta head supports History masking, but uses the comparison in every forward')
+    supported = isinstance(model, SalsaNextTemporalE2E) or direct_delta
     if mode != 'none' and not supported:
         raise ValueError('--temporal-ablation requires a strictly loaded SalsaNextTemporalE2E checkpoint')
     if mode != 'none' and disable_semantic_gate:
@@ -301,7 +306,8 @@ def apply_temporal_ablation(inputs, mode='none'):
 
 def temporal_gamma_metadata(model):
     """Read the loaded attention scale; never modify parameters or RNG state."""
-    if getattr(model, 'temporal_fusion', 'cross_attention') != 'cross_attention':
+    from mos_models.salsanext_temporal_delta import SalsaNextTemporalDelta
+    if isinstance(model, SalsaNextTemporalDelta) or getattr(model, 'temporal_fusion', 'cross_attention') != 'cross_attention':
         return None
     return temporal_scale_metadata(model)
 
@@ -591,13 +597,13 @@ def main(argv=None):
     from helper.mos_cache import check_cache
     lmnet = projection_mode(cfg) == 'lmnet'
     name = cfg["mos_model_params"]["name"]
-    temporal = name in {"salsanext_temporal_mos", "salsanext_temporal_e2e"}
+    temporal = name in {"salsanext_temporal_mos", "salsanext_temporal_e2e", "salsanext_temporal_delta"}
     residual_only = is_residual_model(cfg)
     if residual_only:
         from helper.mfmos_residual import settings as residual_settings
         from mfmos_residual_dataset import residual_input
         residual_spec = residual_settings(cfg)
-    e2e = name == "salsanext_temporal_e2e"
+    e2e = name in {"salsanext_temporal_e2e", "salsanext_temporal_delta"}
     mp = cfg["model_params"]
     input_mode = cfg["mos_data_params"].get("input_mode", "range_residual")
     projection = ProjectionConfig(int(mp["grid_height"]), int(mp["grid_width"]),

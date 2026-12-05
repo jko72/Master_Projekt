@@ -9,6 +9,7 @@ import datetime
 import os
 import random
 import shutil
+import subprocess
 import sys
 import time
 import math
@@ -44,6 +45,7 @@ from helper.temporal_usage import usage_settings, TemporalUsageStatistics
 from helper.temporal_fusion import temporal_fusion_settings
 from helper.mfmos_residual import is_residual_model, validate_config as validate_residual_config
 from mos_models.salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
+from mos_models.salsanext_temporal_delta import MODEL_NAME as DELTA_MODEL, validate_delta_config
 
 
 def distributed():
@@ -128,7 +130,8 @@ def read_config(path):
     backbone_settings(cfg)
     temporal_fusion_settings(cfg)
     residual_model = is_residual_model(cfg)
-    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e" and not residual_model:
+    model_name = cfg['mos_model_params']['name']
+    if model_name not in ('salsanext_temporal_e2e', DELTA_MODEL) and not residual_model:
         raise ValueError("This entry requires a temporal E2E or residual-only MOS model")
     if int(cfg["mos_model_params"].get("num_classes", 2)) != 2:
         raise ValueError("Supervised MOS requires num_classes=2; use the MAE entry for reconstruction")
@@ -164,6 +167,10 @@ def read_config(path):
     semantic_model_settings(cfg)
     validate_temporal_offset_sampling(cfg)
     usage_settings(cfg)
+    if model_name == DELTA_MODEL:
+        validate_delta_config(cfg)
+    if cfg.get('mos_history_validation') and model_name != DELTA_MODEL:
+        raise ValueError('This History validation protocol requires the direct delta model')
     return path.resolve(), cfg
 
 
@@ -215,6 +222,14 @@ def make_loader(cfg, split, batch_size, workers, device):
     else:
         sequences = select_sequences(make_sequences(cfg["dataset_path"]), data[f"{split}_sequences"], split)
         dataset = TemporalMOSE2EDataset(sequences, cfg, split=split)
+        if cfg['mos_model_params']['name'] == DELTA_MODEL and split in ('train', 'val'):
+            count = len(dataset)
+            offset = data['previous_offsets'][0]
+            dataset.samples = [s for s in dataset.samples if dataset._lmnet_history_path(
+                dataset.sequence_map[s['seq_id']], s['frame_index']-offset) is not None]
+            dataset.summary['used_frames'] = len(dataset)
+            if primary():
+                print(f'[delta-data] {split} eligible={len(dataset)} without_history={count-len(dataset)}', flush=True)
     if len(dataset) == 0:
         raise ValueError(f"No usable {split} samples after previous_offsets filtering")
     seed = int(cfg["mos_train_params"]["seed"])
@@ -267,7 +282,8 @@ def amp_settings(cfg, device):
 
 def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
               accumulation=1, amp=False, amp_dtype=torch.bfloat16, clip=5.0, max_batches=None,
-              diagnose_validation=False, update_scheduler=None, sample_log=None, temporal_usage=None):
+              diagnose_validation=False, update_scheduler=None, sample_log=None, temporal_usage=None,
+              on_update=None, before_step=None):
     phase_start = time.perf_counter()
     training = optimizer is not None
     offset_stats = TemporalOffsetStatistics(loader.dataset) if training else None
@@ -322,6 +338,7 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         torch.cuda.reset_peak_memory_stats(device)
     iterator = iter(loader)
     for index in range(limit):
+        did_update = False
         if diagnose_validation and not training and index == 0:
             print(f"[val-diagnostic] rank={dist.get_rank() if distributed() else 0} "
                   "fetching first validation batch", flush=True)
@@ -447,6 +464,8 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                     usage_bank = None
                 if sync_step:
                     scaler.unscale_(optimizer)
+                    if before_step is not None:
+                        before_step(model, loss)
                     torch.nn.utils.clip_grad_norm_(
                         model.parameters(), clip if clip > 0 else float("inf"),
                         error_if_nonfinite=not scaler.is_enabled(),
@@ -457,12 +476,15 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
                     scaler.update()
                     if scaler.get_scale() >= old_scale:
                         last_lr, successful_updates = used_lr, successful_updates + 1
+                        did_update = True
                     if update_scheduler is not None and scaler.get_scale() >= old_scale:
                         update_scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         total_seconds += time.perf_counter() - start
+        if did_update and on_update is not None:
+            on_update(successful_updates, used_lr, optimizer.param_groups[0]['lr'])
         n = x.shape[0]
         weight = float(criterion.weight[y[y != -1]].sum()) if criterion.weight is not None else int((y != -1).sum())
         total_loss += float(loss_ce.detach()) * weight
@@ -560,6 +582,8 @@ def run_phase(model, loader, criterion, device, optimizer=None, scaler=None,
         result['phase_seconds'] = float(elapsed)
     if update_scheduler is not None:
         result.update(lr_first_update=first_lr, lr_last_update=last_lr, optimizer_updates=successful_updates)
+    elif on_update is not None:
+        result['optimizer_updates'] = successful_updates
     if offset_stats is not None and offset_stats.enabled:
         result.update(offset_stats.finish(device))
         if primary():
@@ -712,6 +736,8 @@ def main():
     parser.add_argument("--num_workers", type=int, help="DataLoader workers per GPU/process")
     parser.add_argument("--max_batches", type=int, help="Limit train and val batches for a smoke run")
     parser.add_argument("--dry-run", action="store_true", help="One synthetic forward/backward, no dataset or logs")
+    parser.add_argument('--diagnose-delta-training', action='store_true',
+                        help='Verify real direct-delta gradients and the first actual optimizer update')
     parser.add_argument("--diagnose-validation", action="store_true",
                         help="Log the transition to validation and the first validation forward pass")
     args = parser.parse_args()
@@ -737,6 +763,7 @@ def train(args, device):
         cfg["mos_log_params"]["log_root"] = args.log_root
     if getattr(args, "pretrained_path", None) is not None:
         cfg["mos_train_params"]["pretrained_path"] = args.pretrained_path
+    direct_delta = cfg['mos_model_params']['name'] == DELTA_MODEL
     from helper.mos_backbone import backbone_settings, backbone_metadata
     backbone_variant = backbone_settings(cfg)
     check_splits(cfg["mos_data_params"])
@@ -831,6 +858,28 @@ def train(args, device):
     scheduler = make_scheduler(optimizer, train_cfg, math.ceil(limit / accumulation))
     criterion = make_criterion(cfg, device)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
+    if direct_delta:
+        from helper.history_testbed import file_sha256
+        mp = cfg['model_params']
+        radius = unwrap_model(model).temporal.radius
+        cfg['run_metadata'].update(
+            git_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+            source_sha256={path: file_sha256(ROOT/path) for path in (
+                'tools/train_temporal_mos_e2e.py', 'src/mos_models/salsanext_temporal_delta.py',
+                'src/models/range_view_local_temporal_attention.py', 'tools/temporal_delta_history.py',
+                'tools/temporal_c_seq08_data.py', 'tools/evaluate_mos_benchmark.py')},
+            delta=dict(grid=[mp['grid_height']//8, mp['grid_width']//8], stride=8, radius=radius,
+                       maximum_center_distance_input_pixels=8*radius,
+                       horizontal_angle_degrees=360*8*radius/mp['grid_width'],
+                       vertical_angle_degrees=(mp['FOV_UP']-mp['FOV_DOWN'])*8*radius/mp['grid_height'],
+                       current_skip_connections=False, gamma_used=False),
+            seed=train_cfg['seed'], train_frames=len(train_loader.dataset), val_frames=len(val_loader.dataset),
+            updates_per_epoch=math.ceil(limit/accumulation),
+            warmup_updates=scheduler.warmup_steps if isinstance(scheduler, LMNetWarmup) else None,
+            microbatch_batchnorm_frames=2*batch_size,
+            batchnorm_note='BN uses only the Current and History within each microbatch; accumulation preserves the optimizer batch.'),
+        print(f"[delta] {cfg['run_metadata']['delta']} · optimizer updates per epoch "
+              f"{cfg['run_metadata']['updates_per_epoch']} · warmup updates {cfg['run_metadata']['warmup_updates']}", flush=True)
     writer = None
     if primary():
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -854,6 +903,7 @@ def train(args, device):
         dist.broadcast_object_list(locations, src=0)
         run_dir = Path(locations[0])
     best_iou, best_moving, start_epoch = -1., -1., 1
+    updates_done = 0
     if getattr(args, 'resume', None):
         saved = torch.load(args.resume, map_location=device, weights_only=False)
         if saved['config']['run_metadata']['world_size'] != world_size:
@@ -873,6 +923,8 @@ def train(args, device):
         scheduler.load_state_dict(saved['scheduler_state_dict'])
         scaler.load_state_dict(saved['scaler_state_dict'])
         start_epoch = saved['epoch'] + 1
+        if direct_delta:
+            updates_done = saved['optimizer_updates']
         best_iou, best_moving = saved['best_metric'], saved['best_moving_iou']
         state = saved['rng_states'][rank]
         random.setstate(state['python']); np.random.set_state(state['numpy'])
@@ -880,6 +932,29 @@ def train(args, device):
         if device.type == 'cuda':
             torch.cuda.set_rng_state(state['cuda'].cpu(), device)
         train_loader.generator.set_state(state['loader'].cpu())
+    history_enabled = bool(cfg.get('mos_history_validation'))
+    monitor = diagnostics = None
+    if primary() and history_enabled:
+        from temporal_delta_history import HistoryMonitor
+        monitor = HistoryMonitor(cfg, run_dir, device, smoke=args.max_batches is not None)
+    if primary() and direct_delta and getattr(args, 'diagnose_delta_training', False):
+        from temporal_delta_history import StepDiagnostics
+        diagnostics = StepDiagnostics(unwrap_model(model))
+
+    def measure_history(event, epoch, updates):
+        if monitor is not None:
+            loader_state = train_loader.generator.get_state()
+            monitor.record(unwrap_model(model), event, epoch, updates)
+            if not torch.equal(loader_state, train_loader.generator.get_state()):
+                raise RuntimeError('History validation changed the training loader RNG')
+        if distributed():
+            dist.barrier()
+
+    if history_enabled and start_epoch == 1:
+        measure_history('initial', 0, 0)
+    if direct_delta and primary():
+        with (csv_dir/'lr_updates.csv').open('w', newline='') as stream:
+            csv.writer(stream).writerow(('epoch', 'optimizer_update', 'lr_used', 'next_lr'))
     for epoch in range(start_epoch, epochs + 1):
         if hasattr(train_loader.dataset, 'set_epoch'):
             train_loader.dataset.set_epoch(epoch)
@@ -887,16 +962,37 @@ def train(args, device):
             train_loader.sampler.set_epoch(epoch)
         sample_log = (open(run_dir / f'samples_rank{rank}.jsonl', 'a')
                       if projection_mode(cfg) == 'lmnet' and train_cfg.get('write_sample_logs', True) else None)
+        lr_log = (csv_dir/'lr_updates.csv').open('a', buffering=1, newline='') if direct_delta and primary() else None
+        lr_writer = csv.writer(lr_log) if lr_log is not None else None
+
+        def on_update(count, used_lr, next_lr):
+            step = updates_done + count
+            if lr_writer is not None:
+                lr_writer.writerow((epoch, step, used_lr, next_lr))
+            if diagnostics is not None:
+                diagnostics.after(run_dir, step)
+            if history_enabled and step == 300:
+                measure_history('update_300', epoch, step)
+
         train = run_phase(model, train_loader, criterion, device, optimizer, scaler,
                           accumulation, amp_enabled, amp_dtype,
                           float(train_cfg.get("clip_grad_norm", 5.0)), args.max_batches,
                           update_scheduler=scheduler if isinstance(scheduler, LMNetWarmup) else None,
-                          sample_log=sample_log, temporal_usage=temporal_usage)
+                          sample_log=sample_log, temporal_usage=temporal_usage,
+                          on_update=on_update if direct_delta else None,
+                          before_step=(lambda wrapped, loss: diagnostics.before(unwrap_model(wrapped), loss))
+                          if diagnostics is not None else None)
+        if lr_log is not None:
+            lr_log.close()
+        if direct_delta:
+            updates_done += train['optimizer_updates']
         val = run_phase(model, val_loader, criterion, device, max_batches=args.max_batches,
                         amp=amp_enabled, amp_dtype=amp_dtype,
                         diagnose_validation=getattr(args, "diagnose_validation", False), sample_log=sample_log)
         if sample_log is not None:
             sample_log.close()
+        if history_enabled:
+            measure_history('epoch_end', epoch, updates_done)
         trained_lr = optimizer.param_groups[0]["lr"]
         if not isinstance(scheduler, LMNetWarmup):
             scheduler.step()
@@ -938,7 +1034,14 @@ def train(args, device):
                    "model_options": semantic_model_settings(cfg),
                    "input_normalization": normalization(cfg, cfg["mos_data_params"]["input_mode"]),
                    "val_moving_iou": val["moving_iou"], 'val_mean_iou': val['mean_iou']}
+        if direct_delta:
+            payload['optimizer_updates'] = updates_done
         torch.save(payload, checkpoint_dir / "last.pt")
+        if direct_delta:
+            target = checkpoint_dir/f'epoch_{epoch:03d}.pt'
+            temporary = target.with_suffix('.tmp')
+            shutil.copyfile(checkpoint_dir/'last.pt', temporary)
+            temporary.replace(target)
         print(f"checkpoint_written={checkpoint_dir / 'last.pt'}", flush=True)
         if moving_improved:
             torch.save(payload, checkpoint_dir / "best_moving_iou.pt")

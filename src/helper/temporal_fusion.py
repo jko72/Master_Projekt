@@ -23,9 +23,11 @@ def temporal_fusion_settings(cfg):
         skip=params.get('temporal_skip2',False)
         if type(skip) is not bool or (skip and params.get('backbone_variant','legacy')!='mfmos_motion'):
             raise ValueError('temporal_skip2 must be boolean and requires mfmos_motion when enabled')
-    if 'temporal_fusion' in params and params.get('name') != 'salsanext_temporal_e2e':
-        raise ValueError('temporal_fusion is only supported by salsanext_temporal_e2e')
+    if 'temporal_fusion' in params and params.get('name') not in ('salsanext_temporal_e2e', 'salsanext_temporal_delta'):
+        raise ValueError('temporal_fusion is only supported by SalsaNext temporal E2E and delta models')
     if value == 'concat_mlp':
+        if params.get('name') == 'salsanext_temporal_delta':
+            raise ValueError('salsanext_temporal_delta requires cross_attention')
         data = cfg.get('mos_data_params') or {}
         offsets = data.get('previous_offsets', [])
         if (not isinstance(offsets, (tuple, list)) or len(offsets) != 1

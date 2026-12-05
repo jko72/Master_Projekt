@@ -94,7 +94,7 @@ def main():
     device = torch.device(args.device)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = payload["config"]
-    if cfg["mos_model_params"]["name"] != "salsanext_temporal_e2e" and not is_residual_model(cfg):
+    if cfg["mos_model_params"]["name"] not in {"salsanext_temporal_e2e", "salsanext_temporal_delta"} and not is_residual_model(cfg):
         raise ValueError("Checkpoint is not a temporal E2E MOS run")
     check_splits(cfg["mos_data_params"])
     model = build_mos_model(cfg)
