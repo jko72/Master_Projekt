@@ -4,7 +4,10 @@ from .mos_unet import MOSUNetSmall
 from .salsanext_mos import SalsaNextMOS
 from .salsanext_temporal_mos import SalsaNextTemporalMOS
 from .salsanext_temporal_e2e import SalsaNextTemporalE2E
-from .salsanext_temporal_delta import MODEL_NAME as DELTA_MODEL, SalsaNextTemporalDelta, validate_delta_config
+from .salsanext_temporal_delta import (CURRENT_SKIPS, DELTA_MODELS, MODEL_NAME as DELTA_MODEL, TEMPORAL_SKIP,
+                                      SalsaNextTemporalDelta, validate_delta_config)
+from .salsanext_temporal_delta_decoders import (SalsaNextTemporalDeltaDecoderCurrentSkips,
+                                               SalsaNextTemporalDeltaDecoderTemporalSkip)
 
 
 def build_mos_model(cfg):
@@ -42,10 +45,15 @@ def build_mos_model(cfg):
     dropout = float(params.get("dropout", 0.1))
     norm = str(params.get("norm", "batch"))
 
-    if name == DELTA_MODEL:
+    if name in DELTA_MODELS:
         validate_delta_config(cfg)
-        return SalsaNextTemporalDelta(dropout, int(params.get('attention_heads', 8)),
-                                      params.get('radius', 2), int(params.get('compare_channels', 64)))
+        args = (dropout, int(params.get('attention_heads', 8)), params.get('radius', 2),
+                int(params.get('compare_channels', 64)))
+        if name == CURRENT_SKIPS:
+            return SalsaNextTemporalDeltaDecoderCurrentSkips(*args)
+        if name == TEMPORAL_SKIP:
+            return SalsaNextTemporalDeltaDecoderTemporalSkip(*args, skip_radius=params.get('skip_radius', 4))
+        return SalsaNextTemporalDelta(*args)
 
     if name == "unet_small":
         return MOSUNetSmall(

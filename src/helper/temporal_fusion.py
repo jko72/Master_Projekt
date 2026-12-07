@@ -12,6 +12,8 @@ def validate_temporal_fusion(value):
 
 
 def temporal_fusion_settings(cfg):
+    from mos_models.salsanext_temporal_delta import DELTA_MODELS
+
     params = cfg.get('mos_model_params') or {}
     value = validate_temporal_fusion(params.get('temporal_fusion', 'cross_attention'))
     if {'gamma_init','temporal_skip2'} & params.keys():
@@ -23,11 +25,11 @@ def temporal_fusion_settings(cfg):
         skip=params.get('temporal_skip2',False)
         if type(skip) is not bool or (skip and params.get('backbone_variant','legacy')!='mfmos_motion'):
             raise ValueError('temporal_skip2 must be boolean and requires mfmos_motion when enabled')
-    if 'temporal_fusion' in params and params.get('name') not in ('salsanext_temporal_e2e', 'salsanext_temporal_delta'):
+    if 'temporal_fusion' in params and params.get('name') not in ('salsanext_temporal_e2e', *DELTA_MODELS):
         raise ValueError('temporal_fusion is only supported by SalsaNext temporal E2E and delta models')
     if value == 'concat_mlp':
-        if params.get('name') == 'salsanext_temporal_delta':
-            raise ValueError('salsanext_temporal_delta requires cross_attention')
+        if params.get('name') in DELTA_MODELS:
+            raise ValueError('SalsaNext delta models require cross_attention')
         data = cfg.get('mos_data_params') or {}
         offsets = data.get('previous_offsets', [])
         if (not isinstance(offsets, (tuple, list)) or len(offsets) != 1

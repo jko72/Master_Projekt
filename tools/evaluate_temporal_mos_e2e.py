@@ -21,6 +21,7 @@ from mos_models import build_mos_model
 from helper.mos_input import normalization
 from train_temporal_mos_e2e import check_splits, make_criterion, make_loader
 from helper.mfmos_residual import is_residual_model
+from mos_models.salsanext_temporal_delta import DELTA_MODELS
 
 
 def apply_history_mode(x, valid, mode):
@@ -94,7 +95,7 @@ def main():
     device = torch.device(args.device)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = payload["config"]
-    if cfg["mos_model_params"]["name"] not in {"salsanext_temporal_e2e", "salsanext_temporal_delta"} and not is_residual_model(cfg):
+    if cfg["mos_model_params"]["name"] not in {"salsanext_temporal_e2e", *DELTA_MODELS} and not is_residual_model(cfg):
         raise ValueError("Checkpoint is not a temporal E2E MOS run")
     check_splits(cfg["mos_data_params"])
     model = build_mos_model(cfg)

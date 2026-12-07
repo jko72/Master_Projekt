@@ -45,7 +45,7 @@ from helper.temporal_usage import usage_settings, TemporalUsageStatistics
 from helper.temporal_fusion import temporal_fusion_settings
 from helper.mfmos_residual import is_residual_model, validate_config as validate_residual_config
 from mos_models.salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
-from mos_models.salsanext_temporal_delta import MODEL_NAME as DELTA_MODEL, validate_delta_config
+from mos_models.salsanext_temporal_delta import DECODER_MODELS, DELTA_MODELS, validate_delta_config
 
 
 def distributed():
@@ -131,7 +131,7 @@ def read_config(path):
     temporal_fusion_settings(cfg)
     residual_model = is_residual_model(cfg)
     model_name = cfg['mos_model_params']['name']
-    if model_name not in ('salsanext_temporal_e2e', DELTA_MODEL) and not residual_model:
+    if model_name not in ('salsanext_temporal_e2e', *DELTA_MODELS) and not residual_model:
         raise ValueError("This entry requires a temporal E2E or residual-only MOS model")
     if int(cfg["mos_model_params"].get("num_classes", 2)) != 2:
         raise ValueError("Supervised MOS requires num_classes=2; use the MAE entry for reconstruction")
@@ -167,10 +167,10 @@ def read_config(path):
     semantic_model_settings(cfg)
     validate_temporal_offset_sampling(cfg)
     usage_settings(cfg)
-    if model_name == DELTA_MODEL:
+    if model_name in DELTA_MODELS:
         validate_delta_config(cfg)
-    if cfg.get('mos_history_validation') and model_name != DELTA_MODEL:
-        raise ValueError('This History validation protocol requires the direct delta model')
+    if cfg.get('mos_history_validation') and model_name not in DELTA_MODELS:
+        raise ValueError('This History validation protocol requires a delta model')
     return path.resolve(), cfg
 
 
@@ -222,7 +222,7 @@ def make_loader(cfg, split, batch_size, workers, device):
     else:
         sequences = select_sequences(make_sequences(cfg["dataset_path"]), data[f"{split}_sequences"], split)
         dataset = TemporalMOSE2EDataset(sequences, cfg, split=split)
-        if cfg['mos_model_params']['name'] == DELTA_MODEL and split in ('train', 'val'):
+        if cfg['mos_model_params']['name'] in DELTA_MODELS and split in ('train', 'val'):
             count = len(dataset)
             offset = data['previous_offsets'][0]
             dataset.samples = [s for s in dataset.samples if dataset._lmnet_history_path(
@@ -763,7 +763,9 @@ def train(args, device):
         cfg["mos_log_params"]["log_root"] = args.log_root
     if getattr(args, "pretrained_path", None) is not None:
         cfg["mos_train_params"]["pretrained_path"] = args.pretrained_path
-    direct_delta = cfg['mos_model_params']['name'] == DELTA_MODEL
+    model_name = cfg['mos_model_params']['name']
+    delta_model = model_name in DELTA_MODELS
+    decoder_model = model_name in DECODER_MODELS
     from helper.mos_backbone import backbone_settings, backbone_metadata
     backbone_variant = backbone_settings(cfg)
     check_splits(cfg["mos_data_params"])
@@ -858,7 +860,7 @@ def train(args, device):
     scheduler = make_scheduler(optimizer, train_cfg, math.ceil(limit / accumulation))
     criterion = make_criterion(cfg, device)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
-    if direct_delta:
+    if delta_model:
         from helper.history_testbed import file_sha256
         mp = cfg['model_params']
         radius = unwrap_model(model).temporal.radius
@@ -872,7 +874,7 @@ def train(args, device):
                        maximum_center_distance_input_pixels=8*radius,
                        horizontal_angle_degrees=360*8*radius/mp['grid_width'],
                        vertical_angle_degrees=(mp['FOV_UP']-mp['FOV_DOWN'])*8*radius/mp['grid_height'],
-                       current_skip_connections=False, gamma_used=False),
+                       current_skip_connections=decoder_model, gamma_used=False),
             seed=train_cfg['seed'], train_frames=len(train_loader.dataset), val_frames=len(val_loader.dataset),
             updates_per_epoch=math.ceil(limit/accumulation),
             warmup_updates=scheduler.warmup_steps if isinstance(scheduler, LMNetWarmup) else None,
@@ -880,6 +882,20 @@ def train(args, device):
             batchnorm_note='BN uses only the Current and History within each microbatch; accumulation preserves the optimizer batch.'),
         print(f"[delta] {cfg['run_metadata']['delta']} · optimizer updates per epoch "
               f"{cfg['run_metadata']['updates_per_epoch']} · warmup updates {cfg['run_metadata']['warmup_updates']}", flush=True)
+    if decoder_model:
+        from temporal_delta_history import shared_decoder_initialization
+        raw = unwrap_model(model)
+        metadata = cfg['run_metadata']
+        decoder_source = 'src/mos_models/salsanext_temporal_delta_decoders.py'
+        metadata['source_sha256'][decoder_source] = file_sha256(ROOT/decoder_source)
+        metadata['decoder_initialization'] = shared_decoder_initialization(raw)
+        metadata['total_parameters'] = sum(p.numel() for p in raw.parameters())
+        metadata['trainable_parameters'] = sum(p.numel() for p in params)
+        if hasattr(raw, 'skip_attention'):
+            r = raw.skip_attention.radius
+            metadata['delta']['temporal_skip'] = dict(grid=[mp['grid_height']//4, mp['grid_width']//4],
+                                                      radius=r, maximum_center_distance_input_pixels=4*r,
+                                                      compare_channels=raw.skip_attention.channels)
     writer = None
     if primary():
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -923,7 +939,7 @@ def train(args, device):
         scheduler.load_state_dict(saved['scheduler_state_dict'])
         scaler.load_state_dict(saved['scaler_state_dict'])
         start_epoch = saved['epoch'] + 1
-        if direct_delta:
+        if delta_model:
             updates_done = saved['optimizer_updates']
         best_iou, best_moving = saved['best_metric'], saved['best_moving_iou']
         state = saved['rng_states'][rank]
@@ -937,7 +953,7 @@ def train(args, device):
     if primary() and history_enabled:
         from temporal_delta_history import HistoryMonitor
         monitor = HistoryMonitor(cfg, run_dir, device, smoke=args.max_batches is not None)
-    if primary() and direct_delta and getattr(args, 'diagnose_delta_training', False):
+    if primary() and delta_model and getattr(args, 'diagnose_delta_training', False):
         from temporal_delta_history import StepDiagnostics
         diagnostics = StepDiagnostics(unwrap_model(model))
 
@@ -952,9 +968,10 @@ def train(args, device):
 
     if history_enabled and start_epoch == 1:
         measure_history('initial', 0, 0)
-    if direct_delta and primary():
+    if delta_model and primary():
         with (csv_dir/'lr_updates.csv').open('w', newline='') as stream:
-            csv.writer(stream).writerow(('epoch', 'optimizer_update', 'lr_used', 'next_lr'))
+            fields = ('epoch', 'optimizer_update', 'lr_used', 'next_lr')
+            csv.writer(stream).writerow((*fields, 'model') if decoder_model else fields)
     for epoch in range(start_epoch, epochs + 1):
         if hasattr(train_loader.dataset, 'set_epoch'):
             train_loader.dataset.set_epoch(epoch)
@@ -962,13 +979,14 @@ def train(args, device):
             train_loader.sampler.set_epoch(epoch)
         sample_log = (open(run_dir / f'samples_rank{rank}.jsonl', 'a')
                       if projection_mode(cfg) == 'lmnet' and train_cfg.get('write_sample_logs', True) else None)
-        lr_log = (csv_dir/'lr_updates.csv').open('a', buffering=1, newline='') if direct_delta and primary() else None
+        lr_log = (csv_dir/'lr_updates.csv').open('a', buffering=1, newline='') if delta_model and primary() else None
         lr_writer = csv.writer(lr_log) if lr_log is not None else None
 
         def on_update(count, used_lr, next_lr):
             step = updates_done + count
             if lr_writer is not None:
-                lr_writer.writerow((epoch, step, used_lr, next_lr))
+                row = (epoch, step, used_lr, next_lr)
+                lr_writer.writerow((*row, model_name) if decoder_model else row)
             if diagnostics is not None:
                 diagnostics.after(run_dir, step)
             if history_enabled and step == 300:
@@ -979,12 +997,12 @@ def train(args, device):
                           float(train_cfg.get("clip_grad_norm", 5.0)), args.max_batches,
                           update_scheduler=scheduler if isinstance(scheduler, LMNetWarmup) else None,
                           sample_log=sample_log, temporal_usage=temporal_usage,
-                          on_update=on_update if direct_delta else None,
+                          on_update=on_update if delta_model else None,
                           before_step=(lambda wrapped, loss: diagnostics.before(unwrap_model(wrapped), loss))
                           if diagnostics is not None else None)
         if lr_log is not None:
             lr_log.close()
-        if direct_delta:
+        if delta_model:
             updates_done += train['optimizer_updates']
         val = run_phase(model, val_loader, criterion, device, max_batches=args.max_batches,
                         amp=amp_enabled, amp_dtype=amp_dtype,
@@ -1007,6 +1025,8 @@ def train(args, device):
         if not primary():
             continue
         row = {"epoch": epoch, "lr": trained_lr}
+        if decoder_model:
+            row['model'] = model_name
         row.update({f"train_{k}": v for k, v in train.items()})
         row.update({f"val_{k}": v for k, v in val.items()})
         with csv_path.open("a", newline="", encoding="utf-8") as handle:
@@ -1016,7 +1036,7 @@ def train(args, device):
             csv_writer.writerow(row)
         if writer:
             for key, value in row.items():
-                if key != "epoch":
+                if key not in ('epoch', 'model'):
                     writer.add_scalar(key, value, epoch)
                     if key.startswith(('train_', 'val_')):
                         phase, name = key.split('_', 1)
@@ -1034,11 +1054,12 @@ def train(args, device):
                    "model_options": semantic_model_settings(cfg),
                    "input_normalization": normalization(cfg, cfg["mos_data_params"]["input_mode"]),
                    "val_moving_iou": val["moving_iou"], 'val_mean_iou': val['mean_iou']}
-        if direct_delta:
+        if delta_model:
             payload['optimizer_updates'] = updates_done
         torch.save(payload, checkpoint_dir / "last.pt")
-        if direct_delta:
-            target = checkpoint_dir/f'epoch_{epoch:03d}.pt'
+        if delta_model:
+            filename = f'{model_name}_epoch_{epoch:03d}.pt' if decoder_model else f'epoch_{epoch:03d}.pt'
+            target = checkpoint_dir/filename
             temporary = target.with_suffix('.tmp')
             shutil.copyfile(checkpoint_dir/'last.pt', temporary)
             temporary.replace(target)

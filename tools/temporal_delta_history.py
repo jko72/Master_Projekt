@@ -1,8 +1,9 @@
-"""Point-level History validation for the production direct delta model."""
+"""Point-level History validation for the SalsaNext delta models."""
 
 import argparse
 from contextlib import contextmanager
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ sys.path.insert(0, str(ROOT/'src'))
 from evaluate_mos_benchmark import load_adapter
 from helper.history_testbed import file_sha256, write_json
 from helper.mos_benchmark_eval import add_counts, point_metrics
-from mos_models.salsanext_temporal_delta import SalsaNextTemporalDelta
+from mos_models.salsanext_temporal_delta import DECODER_MODELS, SalsaNextTemporalDelta, TemporalDeltaCore
 from run_temporal_mos_short_training import inspect, proc_stat, stamp
 from temporal_c_resolution import MODES, write_npz
 from temporal_c_seq08_data import ExactAPSpool, SequenceInputs, weighted_counts
@@ -89,8 +90,9 @@ def eval_state(model, device):
 
 
 def measure(model, cfg, device, fixed, rows, capture=()):
-    if not isinstance(model, SalsaNextTemporalDelta):
-        raise TypeError('History measurement requires the production direct delta head')
+    if not isinstance(model, TemporalDeltaCore):
+        raise TypeError('History measurement requires a SalsaNext delta model')
+    direct_head = isinstance(model, SalsaNextTemporalDelta)
     # This route uses the frozen donor IDs, but recomputes all point and occupancy
     # data at the run's resolution, including for the old 64×512 diagnostic IDs.
     reader = SequenceInputs(Path(cfg['dataset_path']), cfg, {}, fixed)
@@ -101,7 +103,8 @@ def measure(model, cfg, device, fixed, rows, capture=()):
     frame_rows = []
     native_rows = []
     observed = []
-    hook = model.spatial_head.register_forward_hook(lambda _m, _a, value: observed.append(value))
+    capture_layer = model.spatial_head if direct_head else model.temporal
+    hook = capture_layer.register_forward_hook(lambda _m, _a, value: observed.append(value))
     with tempfile.TemporaryDirectory(prefix='mos_delta_ap_') as scratch:
         spools = {mode: ExactAPSpool(Path(scratch)/mode) for mode in MODES}
         try:
@@ -114,7 +117,7 @@ def measure(model, cfg, device, fixed, rows, capture=()):
                         output = model(*(value.to(device) for value in inputs))
                         native = observed.pop()
                         h, w = inputs[0].shape[-2:]
-                        if output.shape != (1, 2, h, w) or native.shape != (1, 2, h//8, w//8):
+                        if output.shape != (1, 2, h, w) or native.shape != (1, 2 if direct_head else 256, h//8, w//8):
                             raise ValueError('Unexpected native or output shape')
                         values = output[0].float().cpu().numpy()
                         if not np.isfinite(values).all():
@@ -165,9 +168,16 @@ class HistoryMonitor:
             raise ValueError('The frozen manifest has a different History offset')
         counts_path = source.parent/'frame_metriken.csv'
         self.rows, truth = subgroup(self.fixed, counts_path)
+        if archived := cfg['mos_history_validation'].get('monitor_manifest'):
+            monitor = read_json(Path(archived))
+            archived_rows = [{k: v for k, v in row.items() if k != 'moving_gt_points'} for row in monitor['rows']]
+            if monitor.get('smoke') or self.rows != archived_rows or any(
+                    truth[row['current_frame']] != row['moving_gt_points'] for row in monitor['rows']):
+                raise ValueError('The declared monitoring subset differs from the archived A treatment')
+            self.rows = archived_rows
         if smoke:
             self.rows = [row for row in self.fixed['rows'] if row['current_frame'] in PROBE_FRAMES]
-        self.capture = PROBE_FRAMES
+        self.capture = PROBE_FRAMES if smoke or cfg['mos_model_params']['name'] not in DECODER_MODELS else ()
         write_json(self.output/'frame_donor_full.json', self.fixed)
         write_json(self.output/'fixed_monitor.json', dict(
             rule='Three consecutive frames nearest each block midpoint, prefer at least one moving-GT frame where available.',
@@ -182,6 +192,8 @@ class HistoryMonitor:
         print(f'[history-validation] {event} epoch={epoch} updates={updates} frames={len(self.rows)}', flush=True)
         metrics, frames, native = measure(model, self.cfg, self.device, self.fixed, self.rows, self.capture)
         stamp = dict(event=event, epoch=epoch, optimizer_updates=updates)
+        if self.cfg['mos_model_params']['name'] in DECODER_MODELS:
+            stamp['model'] = self.cfg['mos_model_params']['name']
         self.metrics.extend(dict(stamp, **row) for row in metrics)
         self.frames.extend(dict(stamp, **row) for row in frames)
         result = dict(stamp, **paired(metrics))
@@ -190,20 +202,41 @@ class HistoryMonitor:
         write_rows(self.output/'curves.csv', self.curves)
         write_rows(self.output/'frame_metrics.csv', self.frames)
         if native:
+            field = 'logits_native' if isinstance(model, SalsaNextTemporalDelta) else 'features_delta'
             write_npz(self.output/f'native_{event}_{updates:07d}.npz',
                       frames=np.asarray([frame for frame, _ in native]), modes=np.asarray(MODES),
-                      logits_native=np.stack([values for _, values in native]))
+                      **{field: np.stack([values for _, values in native])})
             print(f'[history-validation] native probe shape {native[0][1].shape}', flush=True)
         print('[history-validation] '+json.dumps(result), flush=True)
+
+
+def shared_decoder_initialization(model):
+    digest = hashlib.sha256()
+    common = [(key, value) for key, value in model.state_dict().items() if not key.startswith('skip_')]
+    for key, value in common:
+        digest.update(key.encode())
+        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return dict(sha256=digest.hexdigest(), state_tensors=len(common))
 
 
 class StepDiagnostics:
     """One real trainer step, measured at the regular optimizer boundary."""
     def __init__(self, model):
-        self.parameter = model.spatial_head[0].weight
+        self.direct_head = isinstance(model, SalsaNextTemporalDelta)
+        self.parameter = model.spatial_head[0].weight if self.direct_head else model.mos_head.weight
+        self.gradient_names = ['temporal.query.weight', 'temporal.change.0.weight',
+                               'spatial_head.0.weight' if self.direct_head else 'mos_head.weight']
         self.shapes = {}
-        self.handles = [layer.register_forward_hook(self.capture(name)) for name, layer in
-                        (('delta', model.temporal.change), ('native', model.spatial_head), ('final', model))]
+        layers = [('delta', model.temporal), ('final', model)]
+        if self.direct_head:
+            layers.append(('native', model.spatial_head))
+        else:
+            layers.extend((f'up_{stage}', layer) for stage, layer in enumerate(model.ups, 1))
+        if hasattr(model, 'skip_attention'):
+            layers.append(('skip_delta', model.skip_attention))
+            self.gradient_names.extend(('skip_attention.query.weight', 'skip_attention.change.0.weight',
+                                        'skip_fusion.weight'))
+        self.handles = [layer.register_forward_hook(self.capture(name)) for name, layer in layers]
         self.result = None
 
     def capture(self, name):
@@ -214,18 +247,24 @@ class StepDiagnostics:
     def before(self, model, loss):
         if self.result is not None:
             return
-        names = ('temporal.query.weight', 'temporal.change.0.weight', 'spatial_head.0.weight')
         params = dict(model.named_parameters())
         grads = {}
-        for name in names:
+        for name in self.gradient_names:
             grad = params[name].grad
             if grad is None or not bool(torch.isfinite(grad).all()) or not bool(grad.ne(0).any()):
                 raise FloatingPointError(f'Missing, zero or non-finite gradient at {name}')
             grads[name] = float(grad.detach().float().square().mean().sqrt())
         self.before_step = self.parameter.detach().clone()
         b, _, h, w = self.shapes['final']
-        if self.shapes != {'delta': [b, 256, h//8, w//8], 'native': [b, 2, h//8, w//8], 'final': [b, 2, h, w]}:
-            raise ValueError(f'Unexpected direct delta training shapes: {self.shapes}')
+        expected = {'delta': [b, 256, h//8, w//8], 'final': [b, 2, h, w]}
+        if self.direct_head:
+            expected['native'] = [b, 2, h//8, w//8]
+        else:
+            expected.update(up_1=[b, 128, h//4, w//4], up_2=[b, 64, h//2, w//2], up_3=[b, 32, h, w])
+        if hasattr(model, 'skip_attention'):
+            expected['skip_delta'] = [b, 64, h//4, w//4]
+        if self.shapes != expected or not torch.isfinite(loss):
+            raise ValueError(f'Unexpected delta training shapes or loss: {self.shapes}, {loss}')
         self.result = dict(shapes=self.shapes.copy(), loss=float(loss.detach()), gradient_rms=grads)
 
     def after(self, output, update):
@@ -234,6 +273,8 @@ class StepDiagnostics:
         if torch.equal(self.before_step, self.parameter):
             raise RuntimeError('Head weights did not change at the optimizer step')
         self.result.update(optimizer_updates=update, head_weight_changed=True)
+        if self.parameter.is_cuda:
+            self.result['peak_vram_bytes'] = torch.cuda.max_memory_allocated(self.parameter.device)
         write_json(output/'delta_training_smoke.json', self.result)
         for handle in self.handles:
             handle.remove()

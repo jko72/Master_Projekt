@@ -1,0 +1,70 @@
+# Seed-42, 64x2048 training protocol of the 50-epoch A run.
+dataset_path: data/datasets/SemanticKitti/dataset/sequences
+model_params:
+  grid_height: 64
+  grid_width: 2048
+  FOV_UP: 3.0
+  FOV_DOWN: -25.0
+  min_range: 0.0
+  max_range: null
+mos_data_params:
+  input_mode: range_xyz_intensity
+  normalization: paper_normalization
+  previous_offsets: [8]
+  scan_rate_hz: 10.0
+  mos_label_folder: mos_labels_2048_lmnet_v1
+  ignore_index: -1
+  train_sequences: ['00', '01', '02', '03', '04', '05', '06', '07', '09', '10']
+  val_sequences: ['08']
+  test_sequences: ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21']
+  projection_mode: lmnet
+  alignment_version: lmnet_v1
+  online_validation_labels: true
+mos_model_params:
+  name: salsanext_temporal_delta_decoder_current_skips
+  backbone_variant: legacy
+  in_channels: 5
+  num_classes: 2
+  dropout: 0.1
+  attention_heads: 8
+  radius: 2
+  compare_channels: 64
+  temporal_fusion: cross_attention
+mos_augmentation:
+  mode: lmnet
+mos_auxiliary:
+  enabled: false
+mos_train_params:
+  seed: 42
+  deterministic: false
+  epochs: 50
+  batch_size: 2
+  gradient_accumulation: 1
+  num_workers: 2
+  optimizer: sgd
+  learning_rate: 0.01
+  weight_decay: 0.0001
+  momentum: 0.9
+  scheduler: lmnet
+  warmup_epochs: 1
+  lr_decay_per_epoch: 0.99
+  write_sample_logs: false
+  clip_grad_norm: 0.0
+  static_class_weight: 1.0209899532210003
+  moving_class_weight: 296.43707590294014
+  amp: false
+  amp_dtype: float16
+  pretrained_path: null
+  checkpoint_metric: mean_iou
+  loss:
+    type: ce_lovasz
+    lovasz_weight: 1.0
+    lovasz_classes: present
+    lovasz_per_image: false
+mos_log_params:
+  log_root: experiments/temporal_delta_fulltrain/decoder_training
+  run_name: salsanext_temporal_delta_decoder_current_skips
+  use_tensorboard: true
+mos_history_validation:
+  frame_manifest: experiments/temporal_c_seq08/run_20261202T153453Z/frame_donor_manifest.json
+  monitor_manifest: experiments/temporal_delta_fulltrain/run_50ep_20261206T103042Z/training/temporal_delta_off8_64x2048_20261206_103048/history_validation/fixed_monitor.json
