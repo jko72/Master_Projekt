@@ -76,6 +76,7 @@ def verify_forward(checkpoint, device, initialization):
 
     def attention_inputs(key):
         def capture(_layer, args):
+            store(key+'_current', args[0])
             store(key+'_history', args[1])
             store(key+'_history_valid', args[3])
         return capture
@@ -106,11 +107,12 @@ def verify_forward(checkpoint, device, initialization):
         for handle in handles:
             handle.remove()
     full, foreign, mask = (snapshots[mode] for mode in ('full', 'alternate_history', 'mask_history'))
+    temporal_stage = model.temporal_skip_index+1 if temporal else None
+    current_indices = tuple(i for i in range(1, len(model.ups)+1) if i != temporal_stage)
     for mode, record in snapshots.items():
         if (record['logits'].shape != (1, 2, 64, 2048) or not record['logits'].isfinite().all()
                 or not torch.equal(record['central_delta'], record['decoder_input'])):
             raise ValueError(f'{name} {mode} did not decode an unscaled finite delta')
-        current_indices = (2, 3) if temporal else (1, 2, 3)
         if any(not torch.equal(record[f'skip_{i}'], full[f'skip_{i}']) for i in current_indices):
             raise ValueError('A Current-only skip received historical information')
     paths = ('central', 'skip') if temporal else ('central',)
@@ -123,14 +125,19 @@ def verify_forward(checkpoint, device, initialization):
     if temporal:
         skip_only = snapshots['skip_only']
         central_identical = torch.equal(skip_only['central_delta'], full['central_delta'])
+        skip_key = f'skip_{temporal_stage}'
         if (not central_identical or not torch.equal(skip_only['skip_history_valid'], foreign['skip_history_valid'])
-                or torch.equal(skip_only['skip_1'], full['skip_1'])
-                or torch.equal(mask['skip_1'], full['skip_1'])):
+                or not torch.equal(skip_only['central_history'], full['central_history'])
+                or torch.equal(skip_only[skip_key], full[skip_key])
+                or torch.equal(mask[skip_key], full[skip_key])):
             raise ValueError('The targeted donor must affect only the temporal skip input upstream of decoding')
     smoke = read_json(checkpoint.parent.parent/'delta_training_smoke.json')
     return dict(model=name, checkpoint=str(checkpoint.resolve()), sha256=file_sha256(checkpoint), strict_reload=True,
                 parameters=cfg['run_metadata']['total_parameters'], training=smoke,
                 compared_frame=row['current_frame'], current_skip_stages=list(current_indices),
+                central_feature_shape=list(full['central_current'].shape), central_radius=model.temporal.radius,
+                temporal_skip_stage=temporal_stage,
+                temporal_skip_feature_shape=list(full['skip_current'].shape) if temporal else None,
                 history_intervention_paths=list(paths), skip_only_central_delta_identical=central_identical,
                 logits_max_difference={mode: float((record['logits']-full['logits']).abs().max())
                                        for mode, record in snapshots.items() if mode != 'full'})

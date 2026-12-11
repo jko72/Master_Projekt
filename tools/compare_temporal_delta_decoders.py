@@ -128,7 +128,8 @@ def aggregate(rows, keys):
     buckets = defaultdict(list)
     for row in rows:
         buckets[tuple(row[k] for k in keys)].append(row)
-    fields = [k for k, v in rows[0].items() if type(v) is int and k not in ('frame', 'donor', 'checkpoint_epoch')]
+    fields = [k for k, v in rows[0].items()
+              if type(v) is int and k not in keys and k not in ('frame', 'donor', 'checkpoint_epoch')]
     result = []
     for tag, parts in buckets.items():
         row = dict(zip(keys, tag), frames=len(parts))

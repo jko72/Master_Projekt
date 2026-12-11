@@ -45,7 +45,7 @@ from helper.temporal_usage import usage_settings, TemporalUsageStatistics
 from helper.temporal_fusion import temporal_fusion_settings
 from helper.mfmos_residual import is_residual_model, validate_config as validate_residual_config
 from mos_models.salsanext_residual import SalsaNextResidualStack, SalsaNextResidualAttention
-from mos_models.salsanext_temporal_delta import DECODER_MODELS, DELTA_MODELS, validate_delta_config
+from mos_models.salsanext_temporal_delta import DECODER_MODELS, DELTA_MODELS, STRIDE16_MODELS, validate_delta_config
 
 
 def distributed():
@@ -766,6 +766,11 @@ def train(args, device):
     model_name = cfg['mos_model_params']['name']
     delta_model = model_name in DELTA_MODELS
     decoder_model = model_name in DECODER_MODELS
+    deep_delta = model_name in STRIDE16_MODELS
+    named_delta = decoder_model or deep_delta
+    checkpoint_prefix = f'{model_name}_' if deep_delta else ''
+    if deep_delta:
+        cfg['mos_log_params']['run_name'] = model_name
     from helper.mos_backbone import backbone_settings, backbone_metadata
     backbone_variant = backbone_settings(cfg)
     check_splits(cfg["mos_data_params"])
@@ -863,17 +868,18 @@ def train(args, device):
     if delta_model:
         from helper.history_testbed import file_sha256
         mp = cfg['model_params']
-        radius = unwrap_model(model).temporal.radius
+        raw = unwrap_model(model)
+        stride, radius = raw.central_stride, raw.temporal.radius
         cfg['run_metadata'].update(
             git_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
             source_sha256={path: file_sha256(ROOT/path) for path in (
                 'tools/train_temporal_mos_e2e.py', 'src/mos_models/salsanext_temporal_delta.py',
                 'src/models/range_view_local_temporal_attention.py', 'tools/temporal_delta_history.py',
                 'tools/temporal_c_seq08_data.py', 'tools/evaluate_mos_benchmark.py')},
-            delta=dict(grid=[mp['grid_height']//8, mp['grid_width']//8], stride=8, radius=radius,
-                       maximum_center_distance_input_pixels=8*radius,
-                       horizontal_angle_degrees=360*8*radius/mp['grid_width'],
-                       vertical_angle_degrees=(mp['FOV_UP']-mp['FOV_DOWN'])*8*radius/mp['grid_height'],
+            delta=dict(grid=[mp['grid_height']//stride, mp['grid_width']//stride], stride=stride, radius=radius,
+                       maximum_center_distance_input_pixels=stride*radius, spatial_candidates=(2*radius+1)**2,
+                       no_match_tokens=1, horizontal_angle_degrees=360*stride*radius/mp['grid_width'],
+                       vertical_angle_degrees=(mp['FOV_UP']-mp['FOV_DOWN'])*stride*radius/mp['grid_height'],
                        current_skip_connections=decoder_model, gamma_used=False),
             seed=train_cfg['seed'], train_frames=len(train_loader.dataset), val_frames=len(val_loader.dataset),
             updates_per_epoch=math.ceil(limit/accumulation),
@@ -882,6 +888,12 @@ def train(args, device):
             batchnorm_note='BN uses only the Current and History within each microbatch; accumulation preserves the optimizer batch.'),
         print(f"[delta] {cfg['run_metadata']['delta']} · optimizer updates per epoch "
               f"{cfg['run_metadata']['updates_per_epoch']} · warmup updates {cfg['run_metadata']['warmup_updates']}", flush=True)
+    if deep_delta:
+        cfg['run_metadata'].update(model_name=model_name,
+                                   total_parameters=sum(p.numel() for p in raw.parameters()),
+                                   trainable_parameters=sum(p.numel() for p in params))
+        encoder_source = 'src/mos_models/salsanext_parts.py'
+        cfg['run_metadata']['source_sha256'][encoder_source] = file_sha256(ROOT/encoder_source)
     if decoder_model:
         from temporal_delta_history import shared_decoder_initialization
         raw = unwrap_model(model)
@@ -895,7 +907,8 @@ def train(args, device):
             r = raw.skip_attention.radius
             metadata['delta']['temporal_skip'] = dict(grid=[mp['grid_height']//4, mp['grid_width']//4],
                                                       radius=r, maximum_center_distance_input_pixels=4*r,
-                                                      compare_channels=raw.skip_attention.channels)
+                                                      compare_channels=raw.skip_attention.channels,
+                                                      decoder_stage=raw.temporal_skip_index+1)
     writer = None
     if primary():
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -971,7 +984,7 @@ def train(args, device):
     if delta_model and primary():
         with (csv_dir/'lr_updates.csv').open('w', newline='') as stream:
             fields = ('epoch', 'optimizer_update', 'lr_used', 'next_lr')
-            csv.writer(stream).writerow((*fields, 'model') if decoder_model else fields)
+            csv.writer(stream).writerow((*fields, 'model') if named_delta else fields)
     for epoch in range(start_epoch, epochs + 1):
         if hasattr(train_loader.dataset, 'set_epoch'):
             train_loader.dataset.set_epoch(epoch)
@@ -986,7 +999,7 @@ def train(args, device):
             step = updates_done + count
             if lr_writer is not None:
                 row = (epoch, step, used_lr, next_lr)
-                lr_writer.writerow((*row, model_name) if decoder_model else row)
+                lr_writer.writerow((*row, model_name) if named_delta else row)
             if diagnostics is not None:
                 diagnostics.after(run_dir, step)
             if history_enabled and step == 300:
@@ -1025,7 +1038,7 @@ def train(args, device):
         if not primary():
             continue
         row = {"epoch": epoch, "lr": trained_lr}
-        if decoder_model:
+        if named_delta:
             row['model'] = model_name
         row.update({f"train_{k}": v for k, v in train.items()})
         row.update({f"val_{k}": v for k, v in val.items()})
@@ -1056,18 +1069,21 @@ def train(args, device):
                    "val_moving_iou": val["moving_iou"], 'val_mean_iou': val['mean_iou']}
         if delta_model:
             payload['optimizer_updates'] = updates_done
-        torch.save(payload, checkpoint_dir / "last.pt")
+        if deep_delta:
+            payload['model_name'] = model_name
+        last_path = checkpoint_dir/f'{checkpoint_prefix}last.pt'
+        torch.save(payload, last_path)
         if delta_model:
-            filename = f'{model_name}_epoch_{epoch:03d}.pt' if decoder_model else f'epoch_{epoch:03d}.pt'
+            filename = f'{model_name}_epoch_{epoch:03d}.pt' if named_delta else f'epoch_{epoch:03d}.pt'
             target = checkpoint_dir/filename
             temporary = target.with_suffix('.tmp')
-            shutil.copyfile(checkpoint_dir/'last.pt', temporary)
+            shutil.copyfile(last_path, temporary)
             temporary.replace(target)
-        print(f"checkpoint_written={checkpoint_dir / 'last.pt'}", flush=True)
+        print(f"checkpoint_written={last_path}", flush=True)
         if moving_improved:
-            torch.save(payload, checkpoint_dir / "best_moving_iou.pt")
+            torch.save(payload, checkpoint_dir/f'{checkpoint_prefix}best_moving_iou.pt')
         if improved and metric == 'mean_iou':
-            torch.save(payload, checkpoint_dir / 'best_mean_iou.pt')
+            torch.save(payload, checkpoint_dir/f'{checkpoint_prefix}best_mean_iou.pt')
         print(f"epoch={epoch} train_loss={train['loss']:.5f} val_loss={val['loss']:.5f} "
               f"val_moving_iou={val['moving_iou']:.5f} best={best_iou:.5f}")
         if hasattr(criterion, 'movable_criterion'):
@@ -1079,7 +1095,8 @@ def train(args, device):
     if writer:
         writer.close()
     if primary():
-        print(f"Best checkpoint: {checkpoint_dir / ('best_' + train_cfg.get('checkpoint_metric', 'moving_iou') + '.pt')}")
+        best_path = checkpoint_dir / (checkpoint_prefix + 'best_' + train_cfg.get('checkpoint_metric', 'moving_iou') + '.pt')
+        print(f"Best checkpoint: {best_path}")
 
 
 if __name__ == "__main__":

@@ -1,18 +1,23 @@
-"""Temporal MOS directly supervised on the third-pool comparison features."""
+"""Shared Legacy SalsaNext scan comparison at stride 8 or stride 16."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from models.range_view_local_temporal_attention import LocalHistoricalAttention
-from .salsanext_parts import ResBlock, ResContextBlock
+from .salsanext_parts import ResBlock, ResContextBlock, SalsaNextEncoder
 
 
 MODEL_NAME = 'salsanext_temporal_delta'
 CURRENT_SKIPS = 'salsanext_temporal_delta_decoder_current_skips'
 TEMPORAL_SKIP = 'salsanext_temporal_delta_decoder_temporal_skip'
-DECODER_MODELS = (CURRENT_SKIPS, TEMPORAL_SKIP)
-DELTA_MODELS = (MODEL_NAME, *DECODER_MODELS)
+DIRECT_STRIDE16 = 'salsanext_temporal_delta_stride16'
+CURRENT_SKIPS_STRIDE16 = 'salsanext_temporal_delta_decoder_current_skips_stride16'
+TEMPORAL_SKIP_STRIDE16 = 'salsanext_temporal_delta_decoder_temporal_skip_stride16'
+STRIDE16_MODELS = (DIRECT_STRIDE16, CURRENT_SKIPS_STRIDE16, TEMPORAL_SKIP_STRIDE16)
+TEMPORAL_SKIP_MODELS = (TEMPORAL_SKIP, TEMPORAL_SKIP_STRIDE16)
+DECODER_MODELS = (CURRENT_SKIPS, CURRENT_SKIPS_STRIDE16, *TEMPORAL_SKIP_MODELS)
+DELTA_MODELS = (MODEL_NAME, DIRECT_STRIDE16, *DECODER_MODELS)
 
 
 def validate_delta_config(cfg):
@@ -35,11 +40,16 @@ def validate_delta_config(cfg):
             or p.get('temporal_skip2', False)
             or cfg.get('mos_train_params', {}).get('pretrained_path')):
         raise ValueError(f'{name} requires MOS-only supervision and no MAE transfer')
-    radius = p.get('radius', 2)
+    deep = name in STRIDE16_MODELS
+    radius = p.get('radius', 1 if deep else 2)
     if type(radius) is not int or radius < 0:
         raise ValueError('The attention radius must be a nonnegative integer')
-    if 'skip_radius' in p and (name != TEMPORAL_SKIP or type(p['skip_radius']) is not int or p['skip_radius'] < 0):
+    if deep and radius != 1:
+        raise ValueError(f'{name} requires central radius 1')
+    if 'skip_radius' in p and (name not in TEMPORAL_SKIP_MODELS or type(p['skip_radius']) is not int or p['skip_radius'] < 0):
         raise ValueError('skip_radius requires the temporal-skip model and a nonnegative integer')
+    if name == TEMPORAL_SKIP_STRIDE16 and p.get('skip_radius', 4) != 4:
+        raise ValueError(f'{name} requires temporal skip radius 4')
 
 
 class ThirdPoolLegacyEncoder(nn.Module):
@@ -65,26 +75,35 @@ class ThirdPoolLegacyEncoder(nn.Module):
 
 
 class TemporalDeltaCore(nn.Module):
-    def __init__(self, dropout=.1, attention_heads=8, radius=2, compare_channels=64):
+    def __init__(self, dropout=.1, attention_heads=8, radius=2, compare_channels=64, *, central_stride=8):
         super().__init__()
-        self.encoder = ThirdPoolLegacyEncoder(dropout)
+        if central_stride not in (8, 16):
+            raise ValueError('central_stride must be 8 or 16')
+        self.central_stride = central_stride
+        self.encoder = (SalsaNextEncoder(5, dropout) if central_stride == 16 else ThirdPoolLegacyEncoder(dropout))
         self.temporal = LocalHistoricalAttention(256, attention_heads, radius, compare_channels)
         # Preserve the pilot's strict checkpoint layout. The direct head never uses gamma.
         self.temporal.gamma.requires_grad_(False)
+
+    def encode_features(self, scans, *, return_skips):
+        if self.central_stride == 8:
+            return self.encoder(scans, return_skips=return_skips)
+        features, skips = self.encoder(scans)
+        return (features, skips[::-1]) if return_skips else features
 
     def encode_and_compare(self, x, valid, dt, *, return_skips=False):
         if x.ndim != 5 or x.shape[1:3] != (2, 5):
             raise ValueError('x must be [B,2,5,H,W] ordered History, Current')
         b, t, c, h, w = x.shape
-        if h < 8 or w < 8 or h % 8 or w % 8:
-            raise ValueError('Grid dimensions must be positive multiples of eight')
+        if h < self.central_stride or w < self.central_stride or h % self.central_stride or w % self.central_stride:
+            raise ValueError(f'Grid dimensions must be positive multiples of {self.central_stride}')
         if valid.shape == (b, t, 1, h, w):
             valid = valid.squeeze(2)
         if valid.shape != (b, t, h, w) or dt.shape != (b, t):
             raise ValueError('valid must be [B,2,H,W] and dt must be [B,2]')
         if not bool(torch.all(dt[:, -1] == 0)):
             raise ValueError('Current dt must be zero')
-        features = self.encoder(x.reshape(b*t, c, h, w), return_skips=return_skips)
+        features = self.encode_features(x.reshape(b*t, c, h, w), return_skips=return_skips)
         skips = ()
         if return_skips:
             features, skips = features
@@ -103,8 +122,8 @@ class TemporalDeltaCore(nn.Module):
 
 
 class SalsaNextTemporalDelta(TemporalDeltaCore):
-    def __init__(self, dropout=.1, attention_heads=8, radius=2, compare_channels=64):
-        super().__init__(dropout, attention_heads, radius, compare_channels)
+    def __init__(self, dropout=.1, attention_heads=8, radius=2, compare_channels=64, *, central_stride=8):
+        super().__init__(dropout, attention_heads, radius, compare_channels, central_stride=central_stride)
         self.spatial_head = nn.Sequential(nn.Conv2d(256, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, 2, 1))
 
     def forward(self, x, valid, dt):

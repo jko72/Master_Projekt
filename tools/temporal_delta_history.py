@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT/'src'))
 from evaluate_mos_benchmark import load_adapter
 from helper.history_testbed import file_sha256, write_json
 from helper.mos_benchmark_eval import add_counts, point_metrics
-from mos_models.salsanext_temporal_delta import DECODER_MODELS, SalsaNextTemporalDelta, TemporalDeltaCore
+from mos_models.salsanext_temporal_delta import DECODER_MODELS, STRIDE16_MODELS, SalsaNextTemporalDelta, TemporalDeltaCore
 from run_temporal_mos_short_training import inspect, proc_stat, stamp
 from temporal_c_resolution import MODES, write_npz
 from temporal_c_seq08_data import ExactAPSpool, SequenceInputs, weighted_counts
@@ -117,7 +117,8 @@ def measure(model, cfg, device, fixed, rows, capture=()):
                         output = model(*(value.to(device) for value in inputs))
                         native = observed.pop()
                         h, w = inputs[0].shape[-2:]
-                        if output.shape != (1, 2, h, w) or native.shape != (1, 2 if direct_head else 256, h//8, w//8):
+                        stride = model.central_stride
+                        if output.shape != (1, 2, h, w) or native.shape != (1, 2 if direct_head else 256, h//stride, w//stride):
                             raise ValueError('Unexpected native or output shape')
                         values = output[0].float().cpu().numpy()
                         if not np.isfinite(values).all():
@@ -192,7 +193,7 @@ class HistoryMonitor:
         print(f'[history-validation] {event} epoch={epoch} updates={updates} frames={len(self.rows)}', flush=True)
         metrics, frames, native = measure(model, self.cfg, self.device, self.fixed, self.rows, self.capture)
         stamp = dict(event=event, epoch=epoch, optimizer_updates=updates)
-        if self.cfg['mos_model_params']['name'] in DECODER_MODELS:
+        if self.cfg['mos_model_params']['name'] in (*DECODER_MODELS, *STRIDE16_MODELS):
             stamp['model'] = self.cfg['mos_model_params']['name']
         self.metrics.extend(dict(stamp, **row) for row in metrics)
         self.frames.extend(dict(stamp, **row) for row in frames)
@@ -256,16 +257,20 @@ class StepDiagnostics:
             grads[name] = float(grad.detach().float().square().mean().sqrt())
         self.before_step = self.parameter.detach().clone()
         b, _, h, w = self.shapes['final']
-        expected = {'delta': [b, 256, h//8, w//8], 'final': [b, 2, h, w]}
+        stride = model.central_stride
+        expected = {'delta': [b, 256, h//stride, w//stride], 'final': [b, 2, h, w]}
         if self.direct_head:
-            expected['native'] = [b, 2, h//8, w//8]
+            expected['native'] = [b, 2, h//stride, w//stride]
         else:
-            expected.update(up_1=[b, 128, h//4, w//4], up_2=[b, 64, h//2, w//2], up_3=[b, 32, h, w])
+            for stage, channels in enumerate(model.decoder_channels, 1):
+                scale = stride//2**stage
+                expected[f'up_{stage}'] = [b, channels, h//scale, w//scale]
         if hasattr(model, 'skip_attention'):
             expected['skip_delta'] = [b, 64, h//4, w//4]
         if self.shapes != expected or not torch.isfinite(loss):
             raise ValueError(f'Unexpected delta training shapes or loss: {self.shapes}, {loss}')
-        self.result = dict(shapes=self.shapes.copy(), loss=float(loss.detach()), gradient_rms=grads)
+        self.result = dict(shapes=self.shapes.copy(), central_radius=model.temporal.radius,
+                           loss=float(loss.detach()), gradient_rms=grads)
 
     def after(self, output, update):
         if self.result is None or 'optimizer_updates' in self.result:
@@ -275,6 +280,7 @@ class StepDiagnostics:
         self.result.update(optimizer_updates=update, head_weight_changed=True)
         if self.parameter.is_cuda:
             self.result['peak_vram_bytes'] = torch.cuda.max_memory_allocated(self.parameter.device)
+            self.result['peak_reserved_vram_bytes'] = torch.cuda.max_memory_reserved(self.parameter.device)
         write_json(output/'delta_training_smoke.json', self.result)
         for handle in self.handles:
             handle.remove()
