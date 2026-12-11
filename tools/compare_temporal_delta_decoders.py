@@ -52,6 +52,42 @@ def archive():
                 checkpoints=entries)
 
 
+def metric_rows(path):
+    def decode(key, value):
+        if key in ('arm', 'model', 'mode', 'against', 'comparison', 'block'):
+            return value
+        if value in ('True', 'False'):
+            return value == 'True'
+        return int(value) if value.lstrip('+-').isdigit() else float(value)
+
+    return [{k: decode(k, v) for k, v in row.items() if v != ''} for row in read_csv(path)]
+
+
+def load_reference(path, fixed, fixed_sha, alt_epoch, alt_checkpoint):
+    inv = read_json(path/'inventar.json')
+    expected = {'A': (50, A_RUN/'checkpoints/epoch_050.pt'), 'Alt': (alt_epoch, alt_checkpoint)}
+    if (read_json(path/'status.json')['state'] != 'COMPLETED'
+            or inv['frame_manifest_sha256'] != fixed_sha
+            or read_json(path/'frame_donor_manifest.json') != fixed
+            or inv['evaluated'].keys() != expected.keys()):
+        raise ValueError('The completed Alt/A reference must use exactly this frozen point protocol')
+    for arm, (epoch, checkpoint) in expected.items():
+        entry = inv['evaluated'][arm]
+        if (checkpoint is None or entry['epoch'] != epoch or Path(entry['path']).resolve() != checkpoint.resolve()
+                or entry['sha256'] != file_sha256(checkpoint)):
+            raise ValueError(f'The archived comparison used a different checkpoint for {arm}')
+    frames = metric_rows(path/'frame_metriken.csv')
+    frame_ids = {row['current_frame'] for row in fixed['rows']}
+    if (len(frames) != len(frame_ids)*len(MODES)*len(expected)
+            or {(r['arm'], r['mode'], r['frame']) for r in frames} !=
+            {(arm, mode, frame) for arm in expected for mode in MODES for frame in frame_ids}):
+        raise ValueError('The Alt/A reference is missing frame measurements')
+    totals = metric_rows(path/'gesamtmetriken.csv')
+    blocks = metric_rows(path/'block_metriken.csv')
+    exclusive = metric_rows(path/'paarfehler_frame.csv')
+    return inv['evaluated'], frames, totals, blocks, exclusive
+
+
 def ring_basis(reader, frame, positive, negative):
     points = read_scan(reader.scans[frame])
     target = read_point_gt(reader.sequence/'labels'/f'{frame:06d}.label', len(points))
@@ -191,7 +227,12 @@ def evaluate_condition(output, arm, name, model, mode, reader, source, device):
 def compare_errors(reader, source, correct_predictions):
     comparisons = [('A', 'Alt'), ('B', 'A'), ('C', 'B')]
     pairs = [(a, b) for a, b in comparisons if a in correct_predictions and b in correct_predictions]
-    has_alt = 'Alt' in correct_predictions
+    if {'A', 'Alt'} <= correct_predictions.keys():
+        primary, reference = 'A', 'Alt'
+    elif {'B', 'C'} <= correct_predictions.keys():
+        primary, reference = 'C', 'B'
+    else:
+        primary, reference = next(iter(correct_predictions)), None
     examples, exclusive = {}, []
     for row, (_, pos, neg, _) in prefetch(reader, source):
         frame = row['current_frame']
@@ -201,18 +242,44 @@ def compare_errors(reader, source, correct_predictions):
         for a, b in pairs:
             exclusive.append(dict(comparison=f'{a} vs {b}', frame=frame, block=row['block'],
                                   **disagreement(predictions[a], predictions[b], pos, neg, regions)))
-        a = predictions['A']
-        if has_alt:
-            old = predictions['Alt']
+        a = predictions[primary]
+        if reference:
+            old = predictions[reference]
             a_iou, old_iou = (point_metrics(weighted_counts(p, pos, neg))['point_moving_iou'] for p in (a, old))
-            ranks = {'A_more_FP': int(neg[a].sum())-int(neg[old].sum()) if a_iou < old_iou else 0,
-                     'A_extra_TP': int(pos[a & ~old].sum())}
+            ranks = {f'{primary}_more_FP': int(neg[a].sum())-int(neg[old].sum()) if a_iou < old_iou else 0,
+                     f'{primary}_extra_TP': int(pos[a & ~old].sum())}
         else:
-            ranks = {'A_ring_FP': int(neg[a & (regions == 0)].sum()), 'A_TP': int(pos[a].sum())}
+            ranks = {f'{primary}_ring_FP': int(neg[a & (regions == 0)].sum()), f'{primary}_TP': int(pos[a].sum())}
         for label, score in ranks.items():
             if score > examples.get(label, (0,))[0]:
                 examples[label] = (score, frame, visible, pos, neg, predictions)
     return examples, exclusive
+
+
+def decoder_differences(rows, group=None):
+    buckets = defaultdict(dict)
+    for row in rows:
+        buckets[row[group] if group else None][row['arm'], row['mode']] = row
+    output = []
+    for key, metrics in buckets.items():
+        for arm, ref, mode in (('B', 'A', 'full'), ('C', 'B', 'full'), ('C', 'A', 'full'),
+                               ('C', 'C', 'donor_at_skip_only')):
+            if (arm, 'full') not in metrics or (ref, mode) not in metrics:
+                continue
+            a, b = metrics[arm, 'full'], metrics[ref, mode]
+            row = dict(comparison=f'{arm} vs {ref}' if arm != ref else 'C korrekt vs C Skip-Donor')
+            if group:
+                row[group] = key
+            for name in ('iou', 'precision', 'recall'):
+                field = f'point_moving_{name}'
+                row[name+'_pp'] = 100*(a[field]-b[field])
+            if a.get('average_precision') is not None and b.get('average_precision') is not None:
+                row['ap_pp'] = 100*(a['average_precision']-b['average_precision'])
+            for field in ('tp_moving', 'fp_moving', 'fn_moving', *(r+'_fp' for r in REGIONS)):
+                row['delta_'+field] = a[field]-b[field]
+            row['has_moving_gt'] = a['tp_moving']+a['fn_moving'] > 0
+            output.append(row)
+    return output
 
 
 def plot_examples(output, examples):
@@ -262,6 +329,10 @@ def report(output, inventory, totals, contrasts, anchor, paired_totals, blocks):
         lines += [f"Ausgewählter Alt-Checkpoint `{Path(selected['path']).name}` mit "
                   f"SHA-256 `{selected['sha256']}`. Die archivierte Raster-IoU von Alt in Epoche "
                   f"{alt_epoch} beträgt {100*selected['log']['val_moving_iou']:.3f} %.", '']
+    if reference := inventory.get('reused_reference'):
+        source = os.path.relpath(reference, output)
+        lines += ['Alt und A stammen aus dem abgeschlossenen Referenzvergleich. B und C wurden auf demselben '
+                  f'Frame-/Donor-Manifest ausgewertet. [Referenzbericht]({source}/Vergleich_Delta_Decoder_Skips.md)', '']
     lines += ['| Arm | Modell | Epoche | History | Frames | IoU | Precision | Recall | AP | TP | FP | FN |',
               '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|']
     for row in totals:
@@ -321,24 +392,43 @@ def report(output, inventory, totals, contrasts, anchor, paired_totals, blocks):
     if not present_alt:
         lines += ['', 'Die lokale Ringrate von A beschreibt die Konzentration seiner Fehler. Ein Überschuss gegenüber Alt '
                   'und die Ursache möglicher Konturfehler lassen sich ohne dessen Epoche-50-Vorhersagen nicht feststellen.']
-    lines += ['', 'Die Blöcke folgen den eingefrorenen 100er-Intervallen. Die Beispielbilder zeigen den Frame mit '
-              'den meisten Ring-FP und den mit den meisten TP von A. Mit Alt werden stattdessen der IoU-schlechtere '
-              'Frame mit dem größten FP-Überschuss von A und der Frame mit den meisten nur von A erkannten TP gewählt.',
+    lines += ['', 'Die Blöcke folgen den eingefrorenen 100er-Intervallen. In den gepaarten Beispielbildern wird '
+              'der Frame mit größtem FP-Überschuss bei geringerer IoU sowie der Frame mit den meisten zusätzlich '
+              'erkannten bewegten Punkten der zuerst genannten Variante gezeigt.',
               '', '[Gesamtmetriken](gesamtmetriken.csv) · [Framemetriken](frame_metriken.csv) · '
               '[Blockmetriken](block_metriken.csv) · [Checkpointinventar](inventar.json)']
+    figures = sorted(output.glob('*.png'))
+    if figures:
+        lines += ['', ' · '.join(f'[{p.stem}]({p.name})' for p in figures)]
+    if paired_totals:
+        lines += ['', '[Exklusive Fehler je Frame](paarfehler_frame.csv) · '
+                  '[Exklusive Fehler je Block](paarfehler_block.csv) · [Exklusive Fehler gesamt](paarfehler_gesamt.csv)']
     have = {row['arm'] for row in totals}
     if not {'B', 'C'} <= have:
         lines.extend(('', 'B und C warten auf ihre regulären Epoche-50-Checkpoints.'))
     else:
         correct = {r['arm']: r for r in totals if r['mode'] == 'full'}
         lines += ['', '## Decodervergleich', '']
-        for new, old in (('B', 'A'), ('C', 'B')):
+        for new, old in (('B', 'A'), ('C', 'B'), ('C', 'A')):
             d, base = correct[new], correct[old]
             changes = [100*(d[k]-base[k]) for k in ('point_moving_iou', 'point_moving_precision', 'point_moving_recall')]
             lines.append(f'{new} gegenüber {old} bei korrekter History · IoU {changes[0]:+.3f} pp, '
                          f'Precision {changes[1]:+.3f} pp, Recall {changes[2]:+.3f} pp, '
-                         f'TP {d["tp_moving"]-base["tp_moving"]:+d}, FP {d["fp_moving"]-base["fp_moving"]:+d}.')
-        lines.append('Der Vergleich beruht auf einem Trainingsseed. Bei vergleichbarer Leistung ist B die einfachere Variante.')
+                         f'TP {d["tp_moving"]-base["tp_moving"]:+d}, FP {d["fp_moving"]-base["fp_moving"]:+d}, '
+                         f'Ring-FP {d["ring_fp"]-base["ring_fp"]:+d}.')
+        history = {(r['arm'], r['against']): r['iou_pp'] for r in contrasts}
+        lines += ['', f"Der History-Vorteil korrekt gegenüber fremd beträgt {history['B', 'alternate_history']:+.3f} pp für B "
+                  f"und {history['C', 'alternate_history']:+.3f} pp für C. Für C beträgt der Effekt des isolierten "
+                  f"Skip-Donors bei festem zentralen Delta {history['C', 'donor_at_skip_only']:+.3f} pp zugunsten der "
+                  "passenden Skip-History, mit Vorzeichen gemäß der Tabelle.",
+                  '', '[Decoderunterschiede gesamt](decoder_vergleiche.csv) · '
+                  '[Decoderunterschiede je Frame](decoder_vergleiche_frame.csv) · '
+                  '[Decoderunterschiede je Block](decoder_vergleiche_block.csv)']
+        champion = max(('A', 'B', 'C'), key=lambda arm: correct[arm]['point_moving_iou'])
+        lines += ['', f'{champion} erreicht unter den drei gleichartig trainierten Epoche-50-Varianten die höchste '
+                  'punktweise Moving-IoU mit korrekter History. Die Precision-/Recall- und Fehlerdifferenzen zeigen '
+                  'die jeweiligen Zielkonflikte. Der Vergleich beruht auf einem Trainingsseed. Bei vergleichbarer '
+                  'Leistung der Decoder ist B die einfachere Variante.']
     lines += ['', '## Reguläre Trainingsaufrufe', '',
               'Nacheinander aus dem Repository ausführen. Beide YAMLs starten frisch mit 50 Epochen.', '',
               '```sh',
@@ -365,11 +455,23 @@ def evaluate(output, args):
             paths[arm] = path
     fixed_path = A_RUN/'history_validation/frame_donor_full.json'
     fixed = read_json(fixed_path)
+    fixed_sha = file_sha256(fixed_path)
     monitor = {row['current_frame'] for row in read_json(A_RUN/'history_validation/fixed_monitor.json')['rows']}
     if len(fixed['rows']) != 4063 or len(monitor) != 123 or len({r['current_frame'] for r in fixed['rows']}) != 4063:
         raise ValueError('Unexpected frozen point protocol')
     device = torch.device(args.device)
     models, infos = {}, {}
+    records, totals, blocks, archived_pairs = [], [], [], []
+    if args.reference:
+        if args.monitor_only or not (args.b and args.c):
+            raise ValueError('Reusing the full Alt/A comparison requires both B and C for full-sequence evaluation')
+        paths.pop('A')
+        alt_path = paths.pop('Alt', None)
+        infos, records, totals, blocks, archived_pairs = load_reference(
+            args.reference, fixed, fixed_sha, alt_epoch, alt_path)
+        print(f'[reference] Reusing completed A/Alt measurements from {args.reference.resolve()}', flush=True)
+    reference_basis = {r['frame']: (r['n_gt_valid'], r['tp_moving']+r['fn_moving'])
+                       for r in records if r['arm'] == 'A' and r['mode'] == 'full'}
     cfg_a = yaml.safe_load((A_RUN/'config.yaml').read_text())
     seed_all(cfg_a['mos_train_params']['seed'], cfg_a['mos_train_params']['deterministic'])
     for arm, checkpoint in paths.items():
@@ -398,16 +500,21 @@ def evaluate(output, args):
             infos[arm]['initialization'] = meta['decoder_initialization']
             infos[arm]['parameters'] = meta['total_parameters']
             infos[arm]['delta'] = meta['delta']
+            if read_json(run/'history_validation/fixed_monitor.json')['rows'] != read_json(
+                    A_RUN/'history_validation/fixed_monitor.json')['rows']:
+                raise ValueError(f'{arm} used a different fixed monitoring subset')
         print(f'[strict-load] {arm} {name} epoch={expected_epoch} {infos[arm]["sha256"]}', flush=True)
     if {'B', 'C'} <= infos.keys() and infos['B']['initialization'] != infos['C']['initialization']:
         raise ValueError('B and C did not start with the same common weights')
-    inventory = dict(alt=alt, evaluated=infos, frame_manifest_sha256=file_sha256(fixed_path))
+    inventory = dict(alt=alt, evaluated=infos, frame_manifest_sha256=fixed_sha)
+    if args.reference:
+        inventory['reused_reference'] = str(args.reference.resolve())
     write_json(output/'inventar.json', inventory)
     write_json(output/'frame_donor_manifest.json', fixed)
     reader = SequenceInputs(Path(cfg_a['dataset_path']), cfg_a, {}, fixed)
     source = [dict(row, subset='other') for row in fixed['rows']
               if not args.monitor_only or row['current_frame'] in monitor]
-    records, totals, blocks, correct_predictions = [], [], [], {}
+    correct_predictions = {}
     # Keep one disk-backed ranking spool at a time, independent of the number of models.
     for arm, model in models.items():
         modes = (*MODES, 'donor_at_skip_only') if arm == 'C' else MODES
@@ -416,6 +523,9 @@ def evaluate(output, args):
                                                      model, mode, reader, source, device)
             for value in values:
                 value['checkpoint_epoch'] = infos[arm]['epoch']
+                if reference_basis and reference_basis[value['frame']] != (
+                        value['n_gt_valid'], value['tp_moving']+value['fn_moving']):
+                    raise ValueError(f"Different point basis for {arm} on frame {value['frame']}")
             records.extend(values)
             key = ('arm', 'model', 'checkpoint_epoch', 'mode')
             [total] = aggregate(values, key)
@@ -423,14 +533,20 @@ def evaluate(output, args):
             blocks.extend(aggregate(values, (*key, 'block')))
             if packed:
                 correct_predictions[arm] = packed
+            write_rows(output/'frame_metriken.csv', records)
+            write_rows(output/'block_metriken.csv', blocks)
+            write_rows(output/'gesamtmetriken.csv', totals)
+            print(f'[metrics saved] {arm} {mode}', flush=True)
+    print('[paired errors] comparing matched predictions', flush=True)
     examples, exclusive = compare_errors(reader, source, correct_predictions)
+    exclusive = [*archived_pairs, *exclusive]
     evaluated_anchor = [r for r in records if r['arm'] == 'A' and r['mode'] == 'full' and r['frame'] in monitor]
     anchor = tuple(sum(r[k] for r in evaluated_anchor) for k in COUNTS[:3])
     if anchor != ANCHOR:
         print(f'[monitor anchor mismatch] measured={anchor} archived={ANCHOR}', flush=True)
     print(f'[monitor anchor] {anchor}', flush=True)
     contrasts = []
-    for arm in models:
+    for arm in infos:
         rows = [r for r in totals if r['arm'] == arm]
         stats = paired(rows)
         for other in MODES[1:]:
@@ -454,6 +570,10 @@ def evaluate(output, args):
         write_rows(output/'paarfehler_frame.csv', exclusive)
         write_rows(output/'paarfehler_block.csv', aggregate(exclusive, ('comparison', 'block')))
         write_rows(output/'paarfehler_gesamt.csv', paired_totals)
+    if {'B', 'C'} <= infos.keys():
+        write_rows(output/'decoder_vergleiche.csv', decoder_differences(totals))
+        write_rows(output/'decoder_vergleiche_frame.csv', decoder_differences(records, 'frame'))
+        write_rows(output/'decoder_vergleiche_block.csv', decoder_differences(blocks, 'block'))
     plot_examples(output, examples)
     report(output, inventory, totals, contrasts, anchor, paired_totals, blocks)
 
@@ -463,6 +583,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--alt-epoch', type=int, help='Explicitly select another archived epoch from Alt job 5779')
+    parser.add_argument('--reference', type=Path, help='Reuse the completed full-sequence Alt/A comparison')
     parser.add_argument('--b', type=Path)
     parser.add_argument('--c', type=Path)
     parser.add_argument('--monitor-only', action='store_true')
