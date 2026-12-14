@@ -71,6 +71,7 @@ docs/
 *.sh
 *.slurm
 /experiments/
+/results/residual_temporal_seq08_step2_*/
 
 # Lokale Berichte und Ergebnistabellen im Repository-Root.
 /*.csv

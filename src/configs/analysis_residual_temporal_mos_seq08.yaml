@@ -1,0 +1,22 @@
+dataset_path: data/datasets/SemanticKitti/dataset/sequences
+sequence: '08'
+reference_frames: [1644, 1963, 2005, 2530, 3246]
+neighbors: 3
+history_offset: 8
+reference_run: experiments/temporal_delta_fulltrain/decoder_final_20261210T125810Z
+models:
+  A: {name: salsanext_temporal_delta, epoch: 50}
+  C: {name: salsanext_temporal_delta_decoder_temporal_skip, epoch: 50}
+  B: {name: salsanext_temporal_delta_decoder_current_skips, epoch: 50, optional: true}
+  Alt: {name: salsanext_temporal_e2e, epoch: 57, optional: true}
+# Each model can specify checkpoint explicitly to override the archive path.
+output_root: experiments/residual_temporal_exploration
+device: cuda
+residual_quantiles: {low: 25, high: 90}
+visualization:
+  dpi: 220
+  range_max_m: 70
+  difference_max_m: 12
+  residual_max: 0.6
+  rois_per_frame: 3
+  roi_padding: 9

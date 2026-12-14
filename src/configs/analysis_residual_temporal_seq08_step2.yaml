@@ -1,0 +1,14 @@
+dataset_path: data/datasets/SemanticKitti/dataset/sequences
+sequence: '08'
+history_offset: 8
+first_frame: 8
+last_frame: 4070
+pilot_centers: [1644, 1963, 2005, 2530, 3246]
+pilot_run: experiments/residual_temporal_exploration/seq08_20261214T101137Z
+reference_run: experiments/temporal_delta_fulltrain/decoder_final_20261210T125810Z
+models:
+  A: {name: salsanext_temporal_delta, epoch: 50}
+  C: {name: salsanext_temporal_delta_decoder_temporal_skip, epoch: 50}
+residual_thresholds: {low: 0.004103800747543573, high: 0.21650098264217377}
+output_root: experiments
+device: cuda
