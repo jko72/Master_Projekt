@@ -44,6 +44,10 @@ tools/_backup_references/
 Master_Projekt_Results/
 # --- Präsentationsexporte ---
 presentation_assets/
+/seminar_iii_assets/
+/tools/export_seminar_lidar.py
+/tools/seminar_lidar_exports.py
+/tools/seminar_lidar_figures.py
 docs/
 
 # Reviewable MF-MOS additions (override local .git/info/exclude patterns).
